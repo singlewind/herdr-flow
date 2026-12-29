@@ -1,0 +1,6 @@
+# Written by Herdr into every mod folder
+mods/*/*.d.ts
+mods/*/jsconfig.json
+__pycache__/
+*.error
+.DS_Store

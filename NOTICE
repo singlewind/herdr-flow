@@ -1,0 +1,25 @@
+herdr-flow
+
+This product includes software from Herdr (https://herdr.dev), licensed under
+the Apache License, Version 2.0:
+
+- layouts/flow.json is copied from Herdr's layouts/main.json (0.1.21), with its
+  sidebar and tab-bar blocks pointed at flow-side and flow-tabs, a Tasks button
+  block beside the tab bar, and a Tasks block in the right panel's stack.
+- mods/flow-side is copied from Herdr's mods/sheet-side (0.1.21). spaces.js,
+  agents.js and main.js changed to group spaces and agents by Flow task, with
+  "Group by task" and "Fold all tasks" buttons in each panel's header, and
+  agents.js publishes the grouped order for agent navigation; spaces.js also
+  shows a jj checkout's bookmark or change id instead of "(detached)". Their
+  overlays point at flow-side. tasks.js is new.
+- mods/flow-tabs is copied from Herdr's mods/sheet-tabs (0.1.21); main.js
+  changed to remember the Tasks panel per space like Files and Changes, to
+  keep the shown panel in a space that a Flow button just opened, and to point
+  its overlay and icons at flow-tabs. preview.svg is redrawn from Herdr's to
+  show task groups and the Tasks panel.
+- Both mod.json files have their own title and record the mod they were cloned
+  from (cloned_from).
+
+mods/flow-tasks, bin/flow, skills/flow, skills/flow-review, skills/auto-dev, tests,
+install.sh and assets/logo.* are original to this project. The screenshots (preview.png,
+assets/tasks.png) show Herdr's interface with made-up tasks.

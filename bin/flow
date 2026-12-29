@@ -1,0 +1,1299 @@
+#!/usr/bin/env python3
+"""Track tasks with their docs, tickets (Jira work items and GitHub issues) and GitHub PRs."""
+import argparse
+import concurrent.futures
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import parse_qs, urlparse
+
+STAGES = ["plan", "build", "deploy", "done"]
+SOURCES = ["command", "panel", "auto"]
+TICKET_KEY = re.compile(r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")
+PR_PATH = re.compile(r"^/([^/]+)/([^/]+)/pull/([0-9]+)(/.*)?$")
+ISSUE_PATH = re.compile(r"^/([^/]+)/([^/]+)/issues/([0-9]+)/?$")
+ISSUE_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { issue(number: $number) {
+    title state stateReason assignees(first: 10) { nodes { login name } }
+    %s
+  } }
+}"""
+ISSUE_STATUS = "status { name category { key } }"
+# Reading a Project's Status needs gh's read:project scope; without it the query is retried without projects.
+ISSUE_PROJECTS = """projectItems(first: 5) { nodes { fieldValueByName(name: "Status") {
+      ... on ProjectV2ItemFieldSingleSelectValue { name } } } }"""
+STATUS_CATEGORY = {"backlog": "new", "planned": "new", "started": "indeterminate",
+                   "completed": "done", "not_planned": "done", "duplicate": "done"}
+DONE_WORDS = {"done", "closed", "complete", "completed", "shipped", "released"}
+# A done status that means dropped, not finished (Jira's Won't Do, a duplicate).
+DROPPED = re.compile(r"won'?t|not planned|cancel|reject|duplicate|obsolete|abandon|declined", re.I)
+TODO_WORDS = {"todo", "to do", "backlog", "new", "triage", "ready", "icebox"}
+PR_SHORT = re.compile(r"^(?:([^/\s#]+/[^/\s#]+))?#([0-9]+)$")
+PR_FIELDS = ("number,title,state,isDraft,author,reviewDecision,statusCheckRollup,reviewRequests,mergedAt,"
+             "headRefName,closingIssuesReferences,headRepository,headRepositoryOwner")
+THREADS_QUERY = """query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line originalLine
+      first: comments(first: 1) { nodes { databaseId author { login } body url } }
+      last: comments(last: 20) { nodes { state author { login } } } } }
+  } }
+}"""
+KEY_IN_TITLE = re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]+-[1-9][0-9]*)(?![A-Za-z0-9])")
+# Branches are often lower case (plt-123-fix); anything that isn't a real key fails twg and is never linked.
+KEY_IN_BRANCH = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]+-[1-9][0-9]*)(?![0-9])")
+GITHUB_REMOTE = re.compile(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+DEFAULT_BRANCHES = {"main", "master"}
+# Herdr's space colors (theme tokens), so a task's mark reads like a space's.
+COLORS = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"]
+CI_FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}
+CI_PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+TOOL_TIMEOUT = 60
+CHECKOUT_TIMEOUT = 150
+
+
+class FlowError(Exception):
+    pass
+
+
+def home():
+    return os.path.expanduser(os.environ.get("FLOW_HOME") or "~/.config/herdr-flow")
+
+
+def tasks_dir():
+    return os.path.join(home(), "tasks")
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def instant(stamp):
+    """A saved time as a datetime, or None if there is none."""
+    return datetime.datetime.fromisoformat(stamp) if stamp else None
+
+
+# Task files all_tasks couldn't read, by path, with why.
+UNREADABLE = {}
+
+
+@contextlib.contextmanager
+def locked():
+    """Hold the store's lock so concurrent writers (panel, agents) never lose an edit."""
+    os.makedirs(tasks_dir(), exist_ok=True)
+    with open(os.path.join(home(), ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def task_path(tid):
+    return os.path.join(tasks_dir(), f"{tid}.json")
+
+
+def all_tasks():
+    out = []
+    if not os.path.isdir(tasks_dir()):
+        return out
+    for name in os.listdir(tasks_dir()):
+        if re.fullmatch(r"[0-9]+\.json", name):
+            # One unreadable file (cut short, or edited by hand) shouldn't stop every other task.
+            try:
+                with open(os.path.join(tasks_dir(), name)) as f:
+                    out.append(filled(json.load(f)))
+            except (OSError, ValueError) as e:
+                path = tilde(os.path.join(tasks_dir(), name))
+                if path not in UNREADABLE:
+                    print(f"flow: skipping {path}: {e}", file=sys.stderr)
+                UNREADABLE[path] = f"can't read {path}: {e}"
+
+    return sorted(out, key=lambda t: t["id"])
+
+
+def filled(task):
+    """Bring a task saved by an older version up to date: missing fields, and the stages that became Plan."""
+    if task.get("stage") in ("problem", "spec", "split"):
+        task["stage"] = "plan"
+    task.setdefault("spaces", [])
+    task.setdefault("ignored", [])
+    task.setdefault("shared", [])
+    return task
+
+
+def load(tid):
+    try:
+        with open(task_path(tid)) as f:
+            return filled(json.load(f))
+    except FileNotFoundError:
+        raise FlowError(f"no task {tid}") from None
+    except ValueError as e:
+        raise FlowError(f"can't read {tilde(task_path(tid))}: {e}") from None
+
+
+def save(task, touch=True):
+    if touch:
+        task["updated"] = now()
+    fd, tmp = tempfile.mkstemp(dir=tasks_dir(), suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(task, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, task_path(task["id"]))
+
+
+def source(by):
+    src = {"by": by, "at": now()}
+    if by == "command" and os.environ.get("HC_TERMINAL_ID"):
+        src["terminal"] = os.environ["HC_TERMINAL_ID"]
+    return src
+
+
+def parse_ref(ref):
+    """Classify a reference as a PR, ticket or doc, as (kind, identity, fields)."""
+    ref = ref.strip()
+    url = urlparse(ref)
+    if url.scheme in ("http", "https") and url.netloc:
+        m = PR_PATH.match(url.path)
+        if url.netloc.lower() == "github.com" and m:
+            repo, number = f"{m.group(1)}/{m.group(2)}", int(m.group(3))
+            return "prs", f"{repo}#{number}".lower(), {
+                "repo": repo, "number": number, "url": f"https://github.com/{repo}/pull/{number}"}
+        m = ISSUE_PATH.match(url.path)
+        if url.netloc.lower() == "github.com" and m:
+            repo, number = f"{m.group(1)}/{m.group(2)}", int(m.group(3))
+            return "tickets", f"{repo}#{number}".lower(), {
+                "key": f"{repo}#{number}", "github": True, "repo": repo, "number": number,
+                "url": f"https://github.com/{repo}/issues/{number}"}
+        key = None
+        base = ""
+        m = re.match(r"^(/jira)?/browse/([^/]+)/?$", url.path)
+        if m:
+            key = m.group(2)
+            # A self-hosted Jira can live under /jira; on Jira Cloud it is only another form of the link.
+            if m.group(1) and not (url.hostname or "").endswith(".atlassian.net"):
+                base = m.group(1)
+        else:
+            key = (parse_qs(url.query).get("selectedIssue") or [None])[0]
+        if key and TICKET_KEY.match(key):
+            return "tickets", key, {"key": key, "url": f"{url.scheme}://{url.netloc}{base}/browse/{key}"}
+        return "docs", ref, {"ref": ref}
+    if TICKET_KEY.match(ref):
+        return "tickets", ref, {"key": ref}
+    path = os.path.abspath(os.path.expanduser(ref))
+    if os.path.exists(path):
+        return "docs", path, {"ref": path}
+    raise FlowError(f"{ref!r} is not a GitHub PR or issue link, Jira key or link, URL, or existing file")
+
+
+def identity(kind, item):
+    if kind == "prs":
+        return f"{item['repo']}#{item['number']}".lower()
+    if kind == "tickets":
+        return item["key"].lower() if item.get("github") else item["key"]
+    return item["ref"]
+
+
+def find_short(task, ref):
+    """Find a task's PR or GitHub issue by owner/repo#n, or #n when only one linked item has that number."""
+    m = PR_SHORT.match(ref.strip())
+    hits = [(kind, i) for kind in ("prs", "tickets") for i in task[kind]
+            if (kind == "prs" or i.get("github")) and i["number"] == int(m.group(2))
+            and (not m.group(1) or i["repo"].lower() == m.group(1).lower())]
+    if len(hits) != 1:
+        raise FlowError(f"{ref!r} matches {'no' if not hits else 'more than one'} PR or issue on task {task['id']}")
+    return hits[0]
+
+
+def pr_label(pr):
+    return f"{pr['repo']}#{pr['number']}"
+
+
+def summary_line(t):
+    flag = "  (archived)" if t["archived"] else ""
+    return f"{t['id']:>4}  {t['stage']:<8} {t['title']}{flag}"
+
+
+def print_tasks(tasks, out=sys.stdout):
+    if not tasks:
+        print("No tasks. Create one with: flow new <title>", file=out)
+    for t in tasks:
+        print(summary_line(t), file=out)
+
+
+def terminal_space():
+    """The Herdr space id of the terminal flow runs in, or None outside Herdr."""
+    terminal = os.environ.get("HC_TERMINAL_ID")
+    if not terminal:
+        return None
+    code, out, _ = run_tool(["hc", "get", terminal])
+    try:
+        return (json.loads(out).get("labels") or {}).get("herdr.space") if code == 0 else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def need_task(args):
+    """The --task id, else the open task this terminal's space is attached to; otherwise list tasks and stop."""
+    if args.task is not None:
+        return args.task
+    space = terminal_space()
+    if space:
+        owner = next((t for t in all_tasks() if not t["archived"]
+                      and any(sp["id"] == space for sp in t["spaces"])), None)
+        if owner:
+            return owner["id"]
+        why = "this terminal's space is on no task"
+    else:
+        why = "not run in a Herdr terminal"
+    print(f"flow {args.cmd} needs --task <id> ({why}). Open tasks:", file=sys.stderr)
+    print_tasks([t for t in all_tasks() if not t["archived"]], out=sys.stderr)
+    raise SystemExit(1)
+
+
+def cmd_new(args):
+    with locked():
+        tasks = all_tasks()
+        # From the file names, so an unreadable task's id is never reused and its file never replaced.
+        names = os.listdir(tasks_dir()) if os.path.isdir(tasks_dir()) else []
+        tid = max([int(n[:-5]) for n in names if re.fullmatch(r"[0-9]+\.json", n)], default=0) + 1
+        stamp = now()
+        used = [task_color(t) for t in tasks if not t["archived"]]
+        color = min(COLORS, key=lambda c: (used.count(c), COLORS.index(c)))
+        task = {"id": tid, "title": args.title, "notes": args.notes or "", "stage": args.stage, "color": color,
+                "archived": False, "created": stamp, "updated": stamp,
+                "docs": [], "tickets": [], "prs": [], "spaces": [], "ignored": []}
+        save(task)
+    print(tid)
+
+
+def cmd_tasks(args):
+    tasks = all_tasks()
+    if args.archived:
+        tasks = [t for t in tasks if t["archived"]]
+    elif not args.all:
+        tasks = [t for t in tasks if not t["archived"]]
+    if args.json:
+        json.dump(tasks, sys.stdout, indent=2)
+        print()
+    else:
+        print_tasks(tasks)
+
+
+def describe_source(src):
+    who = {"command": "command", "panel": "panel", "auto": "auto-detected"}[src["by"]]
+    if src.get("terminal"):
+        who += f" in terminal {src['terminal']}"
+    return f"{who}, {src['at']}"
+
+
+def ticket_line(k):
+    live = k.get("live")
+    if not live:
+        return k.get("url") or k["key"]
+    who = live["assignee"] or "unassigned"
+    return f"{k['key']}  {live['status']}  {live['summary']}  ({who})  {live['url'] or k.get('url', '')}".rstrip()
+
+
+def pr_line(p):
+    live = p.get("live")
+    if not live:
+        return p["url"]
+    state = "draft" if live["draft"] and live["state"] == "OPEN" else live["state"].lower()
+    if live["state"] == "OPEN":
+        review = live["review"].replace("_", " ").lower() or "no review decision"
+        state += f", {review}, CI {live['ci']}"
+    return f"{pr_label(p)}  {state}  {live['title']}  (by {live['author']})  {p['url']}"
+
+
+def cmd_show(args):
+    t = load(args.id)
+    if args.json:
+        json.dump(t, sys.stdout, indent=2)
+        print()
+        return
+    print(f"{t['id']}  {t['title']}")
+    print(f"stage: {t['stage']}{'  (archived)' if t['archived'] else ''}")
+    if t["notes"]:
+        print(f"notes: {t['notes']}")
+    print(age(t.get("refreshed")))
+    if t["spaces"]:
+        live = open_spaces(quiet=True)
+        print("Spaces:")
+        for sp in t["spaces"]:
+            closed = "" if live is None or any(o["id"] == sp["id"] for o in live) else "  (closed)"
+            print(f"  {sp['name']}  {sp['id']}{closed}  [{describe_source(sp['added'])}]")
+    for label, kind, name in (("Docs", "docs", lambda i: i["ref"]),
+                              ("Tickets", "tickets", ticket_line),
+                              ("PRs", "prs", pr_line)):
+        if t[kind]:
+            print(f"{label}:")
+            for item in t[kind]:
+                print(f"  {name(item)}  [{describe_source(item['added'])}]")
+                waiting = len(unanswered(item, load_state().get("github_login"))) if kind == "prs" else 0
+                if waiting:
+                    print(f"    {waiting} unanswered review comment{'' if waiting == 1 else 's'} (flow comments {pr_label(item)})")
+                if item.get("error"):
+                    print(f"    stale: {item['error']}")
+
+
+def cmd_comments(args):
+    """Print a PR's unanswered review threads, read live, with the ids needed to reply."""
+    if "://" in args.pr:
+        kind, _, fields = parse_ref(args.pr)
+        if kind != "prs":
+            raise FlowError(f"{args.pr!r} is not a GitHub PR link")
+    else:
+        ref = args.pr if "#" in args.pr else f"#{args.pr}"
+        if not PR_SHORT.match(ref):
+            raise FlowError(f"{args.pr!r} is not a PR link or number (#n or owner/repo#n)")
+        task = load(need_task(args))
+        kind, fields = find_short(task, ref)
+        if kind != "prs":
+            raise FlowError(f"{args.pr!r} is an issue, not a PR, on task {task['id']}")
+    code, out, _ = run_tool(["gh", "api", "user", "--jq", ".login"])
+    me = out.strip() if code == 0 and out.strip() else load_state().get("github_login")
+    if not me:
+        raise FlowError("can't tell your GitHub login: gh api user failed")
+    threads, error = fetch_threads(fields["repo"], fields["number"])
+    if threads is None:
+        raise FlowError(f"can't read review threads of {pr_label(fields)}: {error}")
+    waiting = [th for th in threads if th["last"].lower() != me.lower()]
+    if args.json:
+        json.dump({"pr": fields.get("url") or f"https://github.com/{fields['repo']}/pull/{fields['number']}",
+                   "threads": waiting}, sys.stdout, indent=2)
+        print()
+        return 0
+    print(f"{pr_label(fields)}: {len(waiting)} unanswered review comment{'' if len(waiting) == 1 else 's'}")
+    for th in waiting:
+        where = f"{th['path']}:{th['line']}" if th["line"] else th["path"]
+        print(f"\n{where}  {th['author']}{'  (outdated)' if th['outdated'] else ''}")
+        print(f"  thread {th['id']}  comment {th['comment']}  {th['url']}")
+        for line in th["body"].strip().splitlines() or [""]:
+            print(f"  > {line}")
+    return 0
+
+
+def task_color(task):
+    """The task's color token: the one set, else one picked from its id."""
+    return task.get("color") or COLORS[(task["id"] - 1) % len(COLORS)]
+
+
+def short_name(task):
+    """The task's short name for sidebar headers: the one set, else its title's first three words."""
+    return task.get("short") or " ".join(task["title"].split()[:3])
+
+
+def cmd_edit(args):
+    if all(getattr(args, f) is None for f in ("title", "notes", "stage", "short", "color")):
+        raise FlowError("nothing to change: give --title, --notes, --short, --color or --stage")
+    with locked():
+        t = load(args.id)
+        for field in ("title", "notes", "stage", "short", "color"):
+            if getattr(args, field) is not None:
+                t[field] = getattr(args, field)
+        save(t)
+
+
+def set_archived(tid, value):
+    with locked():
+        t = load(tid)
+        t["archived"] = value
+        save(t)
+
+
+def cmd_link(args):
+    tid = need_task(args)
+    kind, ident, fields = parse_ref(args.ref)
+    with locked():
+        t = load(tid)
+        if any(identity(kind, i) == ident for i in t[kind]):
+            print(f"already linked to task {tid}: {args.ref}")
+            return
+        t["ignored"] = [x for x in t["ignored"] if x != f"{kind}:{ident}"]
+        t[kind].append({**fields, "added": source(args.by)})
+        save(t)
+    print(f"linked to task {tid}: {args.ref}")
+
+
+def cmd_unlink(args):
+    tid = need_task(args)
+    with locked():
+        t = load(tid)
+        try:
+            kind, ident, _ = parse_ref(args.ref)
+        except FlowError:
+            kind, ident = "docs", os.path.abspath(os.path.expanduser(args.ref))
+        if PR_SHORT.match(args.ref.strip()):
+            kind, item = find_short(t, args.ref)
+            ident = identity(kind, item)
+        if any(d["ref"] == args.ref.strip() for d in t["docs"]):
+            # A link saved as a doc before Flow knew its kind unlinks by its exact text, before any ticket or PR it names.
+            kind, ident = "docs", args.ref.strip()
+        kept = [i for i in t[kind] if identity(kind, i) != ident]
+        if len(kept) == len(t[kind]):
+            raise FlowError(f"{args.ref!r} is not linked to task {tid}")
+        t[kind] = kept
+        if f"{kind}:{ident}" not in t["ignored"]:
+            t["ignored"].append(f"{kind}:{ident}")
+        save(t)
+    print(f"unlinked from task {tid}: {args.ref}")
+
+
+def open_spaces(quiet=False):
+    """Herdr's open spaces from `herdr-app ls`; None when Herdr can't be asked and quiet is set."""
+    code, out, err = run_tool(["herdr-app", "ls"])
+    if code == 0:
+        try:
+            return json.loads(out)["spaces"]
+        except (ValueError, KeyError, TypeError):
+            code, err = 1, "unreadable output"
+    if quiet:
+        return None
+    raise FlowError(f"can't list Herdr's spaces: herdr-app: {first_line(err, f'exit {code}')}")
+
+
+def find_space(ref, spaces):
+    """Find a space by id or, failing that, by name; a name shared by several spaces is refused."""
+    by_id = [s for s in spaces if s["id"] == ref]
+    if by_id:
+        return by_id[0]
+    by_name = [s for s in spaces if s["name"] == ref]
+    if len(by_name) > 1:
+        raise FlowError(f"{len(by_name)} spaces are called {ref!r}; give its id: "
+                        + ", ".join(s["id"] for s in by_name))
+    return by_name[0] if by_name else None
+
+
+def cmd_attach(args):
+    tid = need_task(args)
+    ref = args.space or terminal_space()
+    if not ref:
+        raise FlowError("give a space id or name, or run flow attach in the Herdr space to attach")
+    found = find_space(ref, open_spaces())
+    if not found:
+        raise FlowError(f"no open Herdr space {ref!r}; `herdr-app ls` lists them")
+    attach_space(tid, found, args.by)
+
+
+def attach_space(tid, found, by):
+    with locked():
+        t = load(tid)
+        if t["archived"]:
+            raise FlowError(f"task {tid} is archived")
+        if any(sp["id"] == found["id"] for sp in t["spaces"]):
+            print(f"already attached to task {tid}: {found['name']}")
+            return
+        for other in all_tasks():
+            if other["id"] != tid and any(sp["id"] == found["id"] for sp in other["spaces"]):
+                other["spaces"] = [sp for sp in other["spaces"] if sp["id"] != found["id"]]
+                save(other)
+                print(f"moved from task {other['id']}: {found['name']}")
+        t["spaces"].append({"id": found["id"], "name": found["name"], "machine": found.get("machine"),
+                            "added": source(by)})
+        save(t)
+    print(f"attached to task {tid}: {found['name']}")
+
+
+def cmd_checkout(args):
+    tid = need_task(args)
+    if load(tid)["archived"]:
+        raise FlowError(f"task {tid} is archived")
+    found = repo_root(os.path.expanduser(args.folder))
+    if not found:
+        raise FlowError(f"{args.folder} is not in a jj or git checkout")
+    root, tool = found
+    dest = f"{re.sub(r'-task-[0-9]+$', '', root)}-task-{tid}"
+    if dest == root:
+        raise FlowError(f"{tilde(root)} is already task {tid}'s own checkout; New checkout on the other task "
+                        "gives that one its own")
+    if os.path.exists(dest):
+        raise FlowError(f"{tilde(dest)} already exists; open a space there and run flow attach in it")
+    if tool == "jj":
+        # trunk() falls back to the empty root commit when origin has no main, master or trunk.
+        if not jj(root, "log", "--no-graph", "-r", "trunk() ~ root()", "-T", "commit_id"):
+            raise FlowError("can't tell origin's default branch; set `revset-aliases.\"trunk()\"` in jj's config")
+        # jj records the shared workspace's files first, as any jj command there does; it changes none of them.
+        code, _, err = run_tool(["jj", "--color=never", "workspace", "add", "--revision", "trunk()", dest], cwd=root,
+                                timeout=CHECKOUT_TIMEOUT)
+    else:
+        start = git(root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") or next(
+            (r for r in ("origin/main", "origin/master") if git(root, "rev-parse", "--verify", "--quiet", r)), None)
+        if not start:
+            raise FlowError("can't tell origin's default branch; `git remote set-head origin --auto` sets it")
+        code, _, err = run_tool(["git", "-C", root, "worktree", "add", "--detach", dest, start], timeout=CHECKOUT_TIMEOUT)
+    if code != 0:
+        # A checkout cut short is removed, so a retry doesn't find a half-made folder.
+        # Forget the workspace only if it is this one: a workspace of that name elsewhere is someone's work.
+        name = os.path.basename(dest)
+        if tool == "jj" and os.path.realpath(jj(root, "workspace", "root", "--name", name) or "") == os.path.realpath(dest):
+            run_tool(["jj", "--color=never", "workspace", "forget", name], cwd=root)
+        if os.path.isdir(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        if tool == "git":
+            run_tool(["git", "-C", root, "worktree", "prune"])
+        raise FlowError(f"can't make {tilde(dest)}: {tool}: {first_line(err, f'exit {code}')}")
+    print(f"made {tilde(dest)} beside {tilde(root)}")
+    before = open_spaces(quiet=True)
+    if before is None:
+        raise FlowError(f"made {tilde(dest)}, but Herdr isn't running: open a space there and run `flow attach` in it")
+    ids = {s["id"] for s in before}
+    run_tool(["herdr-app", "do", "space.new", "--name", os.path.basename(dest), "--folder", dest, "--machine", ""])
+    # space.new returns no id: the new space is the one in dest that wasn't open before.
+    for _ in range(20):
+        made = [s for s in open_spaces(quiet=True) or [] if s["id"] not in ids and not s.get("machine")
+                and os.path.realpath(os.path.expanduser(s.get("folder") or "")) == dest]
+        if made:
+            attach_space(tid, made[0], args.by)
+            return
+        time.sleep(0.5)
+    raise FlowError(f"made {tilde(dest)}, but couldn't find a new space there in Herdr: "
+                    "open one and run `flow attach` in it")
+
+
+def cmd_detach(args):
+    tid = need_task(args)
+    ref = args.space or terminal_space()
+    if not ref:
+        raise FlowError("give a space id or name, or run flow detach in the Herdr space to detach")
+    with locked():
+        t = load(tid)
+        # Closed spaces are gone from Herdr, so match the id or name saved on the task.
+        found = find_space(ref, t["spaces"])
+        if not found:
+            raise FlowError(f"{ref!r} is not attached to task {tid}")
+        t["spaces"] = [sp for sp in t["spaces"] if sp["id"] != found["id"]]
+        save(t)
+    print(f"detached from task {tid}: {found['name']}")
+
+
+def run_tool(argv, cwd=None, timeout=TOOL_TIMEOUT):
+    """Run a tool, returning (exit code, stdout, stderr); a missing tool is exit 127."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    except (FileNotFoundError, NotADirectoryError):
+        if cwd and not os.path.isdir(cwd):
+            return 1, "", f"no folder {cwd}"
+        return 127, "", f"{argv[0]} is not installed or not on PATH"
+    except OSError as e:
+        return 126, "", f"{argv[0]}: {e}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{argv[0]} took longer than {timeout}s"
+    return r.returncode, r.stdout, r.stderr
+
+
+def first_line(text, fallback):
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            return re.sub(r"^Error:\s*", "", line)
+    return fallback
+
+
+def ticket_live(issue):
+    status = issue.get("status") or {}
+    assignee = issue.get("assignee") or {}
+    category = (status.get("statusCategory") or {}).get("key") or ""
+    return {"summary": issue.get("summary") or "", "status": status.get("name") or "", "category": category,
+            "dropped": category == "done" and bool(DROPPED.search(status.get("name") or "")),
+            "assignee": assignee.get("displayName") or "", "project": (issue.get("project") or {}).get("key") or "",
+            "url": issue.get("url") or ""}
+
+
+def fetch_tickets(keys):
+    """Fetch tickets with twg, returning ({key: live}, {key: error})."""
+    if not keys:
+        return {}, {}
+    code, out, err = run_tool(["twg", "jira", "workitem", "get", *keys, "--fields", "summary,status,assignee,project",
+                               "-o", "json", "--output-summary", "none"])
+    try:
+        data = json.loads(out)["data"]
+    except (ValueError, KeyError, TypeError):
+        msg = f"twg: {first_line(err, f'exit {code}')}"
+        return {}, {k: msg for k in keys}
+    found, errors = {}, {}
+    if isinstance(data, list):
+        items = [{"input": i.get("key"), "ok": True, "data": i} for i in data]
+    else:
+        items = data.get("items") or []
+    for item in items:
+        if item.get("ok") and item.get("data"):
+            found[item["data"]["key"]] = ticket_live(item["data"])
+        elif item.get("input"):
+            errors[item["input"]] = f"twg: {(item.get('error') or {}).get('message') or 'not found'}"
+    for k in keys:
+        if k not in found and k not in errors:
+            errors[k] = f"twg: {first_line(err, 'not returned')}"
+    return found, errors
+
+
+def ci_result(checks):
+    if not checks:
+        return "none"
+    states = [(c.get("conclusion") or c.get("state") or "").upper() for c in checks]
+    running = [c for c in checks if c.get("__typename") == "CheckRun" and c.get("status") != "COMPLETED"]
+    if any(s in CI_FAILED for s in states):
+        return "failing"
+    if running or any(s not in CI_PASSED for s in states):
+        return "pending"
+    return "passing"
+
+
+def issue_live(issue, repo):
+    """Turn an issue into ticket status: its own status first, then a GitHub Project's Status, then open/closed."""
+    closed = issue.get("state") == "CLOSED"
+    own = issue.get("status") or {}
+    board = next((((n or {}).get("fieldValueByName") or {}).get("name")
+                  for n in (issue.get("projectItems") or {}).get("nodes") or []
+                  if ((n or {}).get("fieldValueByName") or {}).get("name")), None)
+    assignees = [a.get("name") or a.get("login") or "" for a in (issue.get("assignees") or {}).get("nodes") or []]
+    if own.get("name"):
+        status = own["name"]
+        category = "done" if closed else STATUS_CATEGORY.get((own.get("category") or {}).get("key"), "indeterminate")
+    elif closed:
+        status = "Closed (not planned)" if issue.get("stateReason") == "NOT_PLANNED" else "Closed"
+        category = "done"
+    elif board:
+        status = board
+        word = board.strip().lower()
+        category = "done" if word in DONE_WORDS else "new" if word in TODO_WORDS else "indeterminate"
+    else:
+        status = "Open"
+        category = "indeterminate" if assignees else "new"
+    dropped = category == "done" and ((own.get("category") or {}).get("key") in ("not_planned", "duplicate")
+                                      or issue.get("stateReason") in ("NOT_PLANNED", "DUPLICATE")
+                                      or bool(DROPPED.search(status)))
+    return {"summary": issue.get("title") or "", "status": status, "category": category, "dropped": dropped,
+            "assignee": ", ".join(a for a in assignees if a), "project": repo, "url": ""}
+
+
+def fetch_issue(url, repo):
+    """Read an issue over GraphQL; without the newer status fields if GitHub refuses them."""
+    owner, name = repo.split("/", 1)
+    number = url.rstrip("/").rsplit("/", 1)[1]
+    error = "gh: no answer"
+    for extras in (ISSUE_STATUS + "\n    " + ISSUE_PROJECTS, ISSUE_STATUS, ""):
+        code, out, err = run_tool(["gh", "api", "graphql", "-f", f"query={ISSUE_QUERY % extras}",
+                                   "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"])
+        try:
+            issue = json.loads(out)["data"]["repository"]["issue"]
+        except (ValueError, KeyError, TypeError):
+            issue = None
+        if code == 0 and issue:
+            return issue_live(issue, repo), None
+        error = f"gh: {first_line(err, f'exit {code}')}"
+        if code == 127 or "Could not resolve" in err:
+            break
+    return None, error
+
+
+def fetch_pr(url):
+    code, out, err = run_tool(["gh", "pr", "view", url, "--json", PR_FIELDS])
+    if code != 0:
+        return None, f"gh: {first_line(err, f'exit {code}')}"
+    try:
+        pr = json.loads(out)
+    except ValueError:
+        return None, "gh: unreadable output"
+    requested = [r.get("login") or r.get("slug") or r.get("name") or "" for r in pr.get("reviewRequests") or []]
+    title, branch = pr.get("title") or "", pr.get("headRefName") or ""
+    names = list(dict.fromkeys(KEY_IN_TITLE.findall(title) + [k.upper() for k in KEY_IN_BRANCH.findall(branch)]))
+    closes = [f"https://github.com/{r['repository']['owner']['login']}/{r['repository']['name']}/issues/{r['number']}"
+              for r in pr.get("closingIssuesReferences") or [] if (r.get("repository") or {}).get("owner")]
+    head_owner = (pr.get("headRepositoryOwner") or {}).get("login")
+    head_name = (pr.get("headRepository") or {}).get("name")
+    return {"title": title, "state": pr.get("state") or "", "draft": bool(pr.get("isDraft")),
+            "head_repo": f"{head_owner}/{head_name}" if head_owner and head_name else None,
+            "author": (pr.get("author") or {}).get("login") or "", "review": pr.get("reviewDecision") or "",
+            "ci": ci_result(pr.get("statusCheckRollup")), "requested": requested,
+            "merged_at": pr.get("mergedAt"), "branch": branch, "names": names, "closes": closes}, None
+
+
+def fetch_threads(repo, number):
+    """A PR's unresolved review threads, each with its first comment and its last comment's author."""
+    owner, name = repo.split("/", 1)
+    nodes, after = [], None
+    while True:
+        # -f keeps an all-digit owner or name a string; -F makes number an Int.
+        code, out, err = run_tool(["gh", "api", "graphql", "-f", f"query={THREADS_QUERY}", "-f", f"owner={owner}",
+                                   "-f", f"name={name}", "-F", f"number={number}", *(["-f", f"after={after}"] if after else [])])
+        try:
+            page = json.loads(out)["data"]["repository"]["pullRequest"]["reviewThreads"]
+        except (ValueError, KeyError, TypeError):
+            page = None
+        if code != 0 or page is None:
+            return None, f"gh: {first_line(err, f'exit {code}')}"
+        nodes += page.get("nodes") or []
+        info = page.get("pageInfo") or {}
+        if not info.get("hasNextPage") or not info.get("endCursor"):
+            break
+        after = info["endCursor"]
+    threads = []
+    for n in nodes:
+        first = ((n.get("first") or {}).get("nodes") or [{}])[0]
+        # Your own draft replies in an unsubmitted review come back too; the reviewer can't see them yet.
+        sent = [c for c in (n.get("last") or {}).get("nodes") or [] if c.get("state") != "PENDING"]
+        # A thread with nothing submitted is your own unsent draft.
+        if n.get("isResolved") or not first or not sent:
+            continue
+        last = sent[-1]
+        threads.append({"id": n["id"], "path": n.get("path") or "", "line": n.get("line") or n.get("originalLine"),
+                        "outdated": bool(n.get("isOutdated")), "author": (first.get("author") or {}).get("login") or "",
+                        "comment": first.get("databaseId"), "url": first.get("url") or "", "body": first.get("body") or "",
+                        "last": (last.get("author") or {}).get("login") or ""})
+    return threads, None
+
+
+def unanswered(pr, me):
+    """Review threads on the person's own open PR that wait on them: unresolved, and the last word isn't theirs."""
+    live = pr.get("live") or {}
+    if not me or live.get("state") != "OPEN" or live.get("author", "").lower() != me.lower():
+        return []
+    return [th for th in live.get("threads") or [] if th["last"].lower() != me.lower()]
+
+
+def unanswered_need(pr, count):
+    return f"{pr_label(pr)} has {count} unanswered review comment{'' if count == 1 else 's'}"
+
+
+def git(folder, *args):
+    code, out, _ = run_tool(["git", "-C", folder, *args])
+    return out.strip() if code == 0 else None
+
+
+def jj(folder, *args):
+    # --ignore-working-copy: never snapshot the working copy of an agent working there.
+    code, out, _ = run_tool(["jj", "--ignore-working-copy", "--color=never", *args], cwd=folder)
+    return out.strip() if code == 0 else None
+
+
+def repo_root(folder):
+    """(top folder, "jj" or "git") of the checkout holding folder, the nearest one when they nest; None if none."""
+    gtop = git(folder, "rev-parse", "--show-toplevel")
+    jtop = jj(folder, "workspace", "root")
+    # A colocated jj repo has both at one top; jj wins there.
+    if jtop and (not gtop or len(os.path.realpath(jtop)) >= len(os.path.realpath(gtop))):
+        return os.path.realpath(jtop), "jj"
+    return (os.path.realpath(gtop), "git") if gtop else None
+
+
+def checkout(folder):
+    """(GitHub repo, branches, top folder, tool) of the checkout holding folder, skipping its default branch."""
+    found = repo_root(folder)
+    if not found:
+        return None
+    root, tool = found
+    if tool == "jj":
+        # "origin <url>", or "origin <url> (push: <url>)" with a separate push URL.
+        remotes = {w[0]: w[1] for line in (jj(root, "git", "remote", "list") or "").splitlines()
+                   for w in [line.split()] if len(w) >= 2}
+        remote = GITHUB_REMOTE.search(remotes.get("origin", ""))
+        # json() keeps names like fix#12 from coming back quoted as revset symbols.
+        names = "local_bookmarks.map(|b| json(b.name())).join(\"\\n\") ++ \"\\n\""
+        def read(rev):
+            try:
+                return [json.loads(n) for n in (jj(root, "log", "--no-graph", "-r", rev, "-T", names) or "").split("\n")
+                        if n.strip()]
+            except ValueError:
+                return []
+        # A jj working copy is usually a new commit on top of the branch's, so both count.
+        branches, default = read("@ | @-"), read("present(trunk())")
+    else:
+        remote = GITHUB_REMOTE.search(git(root, "remote", "get-url", "origin") or "")
+        branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        # Other detached checkouts leave HEAD on a commit; its branches are the ones pointing at it.
+        branches = [branch] if branch else (git(root, "for-each-ref", "--points-at", "HEAD",
+                                                "--format=%(refname:short)", "refs/heads") or "").split()
+        default = [(git(root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") or "").split("/", 1)[-1]]
+    if not remote:
+        return None
+    keep = [b for b in dict.fromkeys(branches) if b not in DEFAULT_BRANCHES | set(default)]
+    return f"{remote.group(1)}/{remote.group(2)}", keep, root, tool
+
+
+def in_history(root, tool, oid):
+    """Whether commit oid is in the checkout's own branch: True, False, or None when the checkout lacks the commit.
+
+    A commit the branch only has through the default branch (an old PR merged with a merge commit) doesn't count."""
+    if tool == "jj":
+        if not jj(root, "log", "--no-graph", "-r", f"present({oid})", "-T", "commit_id"):
+            return None
+        # With no default branch known, trunk() is the root commit and every merged head would count.
+        if not jj(root, "log", "--no-graph", "-r", "trunk() ~ root()", "-T", "commit_id"):
+            return False
+        base = "heads(::@ & ::trunk())"
+        return bool(jj(root, "log", "--no-graph", "-r", f"{oid} & ::@ ~ (::{base} ~ {base})", "-T", "commit_id"))
+    if run_tool(["git", "-C", root, "cat-file", "-e", f"{oid}^{{commit}}"])[0] != 0:
+        return None
+    if run_tool(["git", "-C", root, "merge-base", "--is-ancestor", oid, "HEAD"])[0] != 0:
+        return False
+    default = git(root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") or next(
+        (r for r in ("origin/main", "origin/master") if git(root, "rev-parse", "--verify", "--quiet", r)), None)
+    # With no default branch known, an old PR merged into it can't be told apart, so none counts.
+    base = default and git(root, "merge-base", "HEAD", default)
+    if not base:
+        return False
+    return base == oid or run_tool(["git", "-C", root, "merge-base", "--is-ancestor", oid, base])[0] != 0
+
+
+def merged_here(pr, root, tool):
+    """Whether a merged PR was built in this checkout, not on an earlier branch of the same name."""
+    found = in_history(root, tool, pr["headRefOid"])
+    if found is not None:
+        return found
+    # Its last commit may have been made on GitHub ("Update branch", a suggestion) and never fetched.
+    code, out, _ = run_tool(["gh", "pr", "view", pr["url"], "--json", "commits", "--jq", ".commits[].oid"])
+    return code == 0 and any(in_history(root, tool, oid) for oid in out.split())
+
+
+def terminal_folder(address):
+    code, out, _ = run_tool(["hc", "get", address])
+    try:
+        info = json.loads(out) if code == 0 else {}
+    except ValueError:
+        return None
+    return (info.get("foreground") or {}).get("cwd") or info.get("cwd")
+
+
+def branch_pr(repo, branch, root, tool):
+    """The branch's open PR, else its latest merged one whose head is in the checkout's history; never a fork's."""
+    code, out, _ = run_tool(["gh", "pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json",
+                             "url,state,number,headRefOid,headRepository,headRepositoryOwner", "--limit", "20"])
+    try:
+        found = json.loads(out) if code == 0 else []
+    except ValueError:
+        return None
+    # Against the PR's own base repository, which follows a rename that origin's URL may not.
+    own = lambda p: (f"{(p.get('headRepositoryOwner') or {}).get('login')}/"
+                     f"{(p.get('headRepository') or {}).get('name')}").lower() == parse_ref(p["url"])[2]["repo"].lower()
+    found = sorted((p for p in found if own(p)), key=lambda p: -p["number"])
+    pick = next((p for p in found if p.get("state") == "OPEN"), None) or next(
+        (p for p in found if p.get("state") == "MERGED" and p.get("headRefOid") and merged_here(p, root, tool)), None)
+    return parse_ref(pick["url"])[2]["url"] if pick else None
+
+
+def tilde(path):
+    home_dir = os.path.expanduser("~")
+    return "~" + path[len(home_dir):] if path == home_dir or path.startswith(home_dir + os.sep) else path
+
+
+def detect(tasks, pool, open_now, scope=None):
+    """Map task id to PR urls on the branches checked out in its attached spaces on this machine, and task id to
+    the checkouts its spaces share with another task's (whose branches aren't detected).
+
+    scope: the task ids to detect PRs for; every task counts for sharing."""
+    live = {s["id"]: s for s in open_now or [] if not s.get("machine")}
+    terminals = {t["id"]: [(sp["id"], term["terminal"]) for sp in t["spaces"] if sp["id"] in live
+                           for tab in live[sp["id"]].get("tabs") or [] for term in tab.get("terminals") or []]
+                 for t in tasks}
+    addresses = sorted({a for ts in terminals.values() for _, a in ts})
+    folders = dict(zip(addresses, pool.map(terminal_folder, addresses)))
+    # A task with a terminal that can't be read keeps its last known sharing and detects nothing this time.
+    unread = {t["id"] for t in tasks if any(folders.get(a) is None for _, a in terminals[t["id"]])}
+    roots = sorted({f for f in folders.values() if f})
+    # Sharing counts any checkout; PRs only come from GitHub ones.
+    tops = dict(zip(roots, pool.map(repo_root, roots)))
+    checkouts = dict(zip(roots, pool.map(checkout, roots)))
+    where = {t["id"]: {(sp, tops[folders[a]][0]) for sp, a in terminals[t["id"]] if tops.get(folders.get(a))}
+             for t in tasks}
+    users = {}
+    for tid, pairs in where.items():
+        for _, top in pairs:
+            users.setdefault(top, set()).add(tid)
+    for t in tasks:
+        if t["id"] in unread:
+            for s in t["shared"]:
+                users.setdefault(s["folder"], set()).update({t["id"], s["task"]})
+    shared = {tid: [{"space": live[sp]["name"], "folder": top, "task": other}
+                    for sp, top in sorted(pairs) for other in sorted(users[top] - {tid})]
+              for tid, pairs in where.items() if tid not in unread}
+    wanted_ids = {t["id"] for t in tasks if (scope is None or t["id"] in scope) and t["id"] not in unread}
+    own = {t["id"]: {(c[0], b, c[2], c[3]) for _, a in terminals[t["id"]] for c in [checkouts.get(folders.get(a))]
+                     if c and len(users.get(c[2], ())) == 1 for b in c[1]} for t in tasks if t["id"] in wanted_ids}
+    pairs = sorted({p for ps in own.values() for p in ps})
+    prs = dict(zip(pairs, pool.map(lambda p: branch_pr(*p), pairs)))
+    return {tid: sorted({prs[p] for p in ps if prs.get(p)}) for tid, ps in own.items()}, shared
+
+
+def wanted(task, kind, ref):
+    """Whether auto-detect may add ref: not linked to the task yet, and never unlinked from it."""
+    _, ident, _ = parse_ref(ref)
+    return f"{kind}:{ident}" not in task["ignored"] and not any(identity(kind, i) == ident for i in task[kind])
+
+
+def claimed(task, new_prs, prs):
+    """Tickets named or closed by the task's auto-detected PRs that auto-detect may add."""
+    urls = new_prs + [p["url"] for p in task["prs"] if p["added"]["by"] == "auto"]
+    refs = [r for u in urls for live in [(prs.get(u) or (None,))[0]] if live for r in live["names"] + live["closes"]]
+    return [r for r in dict.fromkeys(refs) if wanted(task, "tickets", r)]
+
+
+def login(me_job):
+    """The person's GitHub login: from this refresh's `gh api user`, else the last one seen."""
+    if me_job:
+        code, out, _ = me_job.result()
+        if code == 0 and out.strip():
+            return out.strip()
+    return load_state().get("github_login")
+
+
+def state_path():
+    return os.path.join(home(), "state.json")
+
+
+def load_state():
+    """Flow's own state (the GitHub login); empty when missing or unreadable, since it can always be learned again."""
+    try:
+        with open(state_path()) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_state(state):
+    """Write state.json whole or not at all, as task files are written."""
+    os.makedirs(home(), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=home(), suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, state_path())
+
+
+def refresh(task_ids=None, open_prs_only=False):
+    """Fetch live status for open tasks' tickets and PRs, keeping the last known status on failure.
+
+    open_prs_only: fetch only PRs not yet known to be merged or closed, and leave tickets alone."""
+    # Taken before fetching, to the microsecond, so a refresh that finished meanwhile isn't overwritten with older data.
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    everything = all_tasks()
+    unarchived = [t for t in everything if not t["archived"]]
+    tasks = [t for t in unarchived if task_ids is None or t["id"] in task_ids]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        open_now = None if open_prs_only else open_spaces(quiet=True)
+        detected, shared = ({}, {}) if open_prs_only else detect(unarchived, pool, open_now,
+                                                                 None if task_ids is None else set(task_ids))
+        # A PR already on another task, archived ones included, stays there; so does one an earlier task found now.
+        taken = {identity("prs", p): t["id"] for t in everything for p in t["prs"]}
+        for t in tasks:
+            mine = []
+            for u in detected.get(t["id"], []):
+                ident = parse_ref(u)[1]
+                if wanted(t, "prs", u) and taken.get(ident, t["id"]) == t["id"]:
+                    mine.append(u)
+                    taken[ident] = t["id"]
+            detected[t["id"]] = mine
+        urls = sorted({p["url"] for t in tasks for p in t["prs"]
+                       if not open_prs_only or pr_state(p) not in ("MERGED", "CLOSED")}
+                      | {u for us in detected.values() for u in us})
+        if open_prs_only and not urls:
+            return []
+        me_job = pool.submit(run_tool, ["gh", "api", "user", "--jq", ".login"]) if urls else None
+        prs = dict(zip(urls, pool.map(fetch_pr, urls)))
+        me = login(me_job)
+        # Only the person's own open PRs: unanswered threads are theirs to answer.
+        mine = [u for u in urls if (prs[u][0] or {}).get("state") == "OPEN" and me
+                and (prs[u][0] or {}).get("author", "").lower() == me.lower()]
+        threads = dict(zip(mine, pool.map(lambda u: fetch_threads(parse_ref(u)[2]["repo"], parse_ref(u)[2]["number"]),
+                                          mine)))
+        extra = {} if open_prs_only else {t["id"]: claimed(t, detected[t["id"]], prs) for t in tasks}
+        new_refs = [r for rs in extra.values() for r in rs]
+        keys = [] if open_prs_only else sorted({k["key"] for t in tasks for k in t["tickets"] if not k.get("github")})
+        # Each key guessed from a PR's title or branch gets its own twg call: a bad guess can't stale linked tickets
+        # or block another guess.
+        guessed = sorted({r for r in new_refs if TICKET_KEY.match(r)} - set(keys))
+        issues = {} if open_prs_only else {**{k["url"]: k["repo"] for t in tasks for k in t["tickets"] if k.get("github")},
+                                           **{r: parse_ref(r)[2]["repo"] for r in new_refs if not TICKET_KEY.match(r)}}
+        tickets_job = pool.submit(fetch_tickets, keys)
+        guessed_jobs = [pool.submit(fetch_tickets, [k]) for k in guessed]
+        issue_jobs = {u: pool.submit(fetch_issue, u, repo) for u, repo in issues.items()}
+        found, terrors = tickets_job.result()
+        for job in guessed_jobs:
+            more, more_errors = job.result()
+            found, terrors = {**more, **found}, {**more_errors, **terrors}
+        issue_results = {u: job.result() for u, job in issue_jobs.items()}
+    # Newer means written since this refresh started; a time ahead of the clock (it went back) is just old.
+    started = instant(stamp)
+    with locked():
+        until = datetime.datetime.now(datetime.timezone.utc)
+        newer = lambda saved: started < (instant(saved) or started) <= until
+        if me and me != load_state().get("github_login"):
+            save_state({**load_state(), "github_login": me})
+        # Links made while fetching count too: a PR someone linked to another task meanwhile stays there.
+        taken = {identity("prs", p): t["id"] for t in all_tasks() for p in t["prs"]}
+        for t in tasks:
+            try:
+                t = load(t["id"])
+            except FlowError:
+                continue
+            if t["archived"]:
+                continue
+            # Attachments saved before machines were recorded learn theirs once Herdr lists the space.
+            for sp in t["spaces"]:
+                found_sp = next((s for s in open_now or [] if s["id"] == sp["id"]), None)
+                if "machine" not in sp and found_sp:
+                    sp["machine"] = found_sp.get("machine")
+            # A full refresh that started later has already written the task's own fields.
+            behind = newer(t.get("refreshed"))
+            if open_now is not None and t["id"] in shared and not open_prs_only and not behind:
+                t["shared"] = shared[t["id"]]
+            # A task file that can't be read may hold the PR, so nothing is auto-linked until it can be.
+            kept = [] if UNREADABLE else [u for u in detected.get(t["id"], [])
+                    if wanted(t, "prs", u) and taken.get(parse_ref(u)[1], t["id"]) == t["id"]]
+            for url in kept:
+                t["prs"].append({**parse_ref(url)[2], "added": source("auto")})
+                taken[parse_ref(url)[1]] = t["id"]
+            # Only the tickets of PRs still added, from what was fetched for all of them.
+            for ref in [] if open_prs_only else [r for r in claimed(t, kept, prs) if r in extra.get(t["id"], [])]:
+                # A key or issue that twg or gh can't find (a stray "UTF-8" in a title) is never linked.
+                ok = found.get(ref) if TICKET_KEY.match(ref) else (issue_results.get(ref) or (None,))[0]
+                if ok and wanted(t, "tickets", ref):
+                    t["tickets"].append({**parse_ref(ref)[2], "added": source("auto")})
+            for k in t["tickets"]:
+                if k.get("github"):
+                    live, error = issue_results.get(k["url"], (None, None))
+                    live = {**live, "url": k["url"]} if live else None
+                else:
+                    live, error = found.get(k["key"]), terrors.get(k["key"])
+                if newer(k.get("checked")):
+                    continue
+                if live:
+                    k.update(live=live, checked=stamp)
+                    k.pop("error", None)
+                elif error:
+                    k["error"] = error
+            for p in t["prs"]:
+                if p["url"] in prs and not newer(p.get("checked")):
+                    live, error = prs[p["url"]]
+                    if live:
+                        found_threads, _ = threads.get(p["url"], (None, None))
+                        # A failed thread read keeps the last known threads rather than clearing the count.
+                        if p["url"] in threads:
+                            live["threads"] = found_threads if found_threads is not None \
+                                else (p.get("live") or {}).get("threads") or []
+                        p.update(live=live, checked=stamp)
+                        p.pop("error", None)
+                    else:
+                        p["error"] = error
+            if not open_prs_only and not behind:
+                t["refreshed"] = stamp
+            save(t, touch=False)
+    new_keys = {r for r in new_refs if TICKET_KEY.match(r)}
+    errors = ({e for k, e in terrors.items() if k not in new_keys}
+              | {e for u, (_, e) in list(prs.items()) + list(issue_results.items()) if e and u not in new_refs}
+              | {e for _, e in threads.values() if e})
+    return sorted(errors)
+
+
+def pr_state(pr):
+    return (pr.get("live") or {}).get("state", "")
+
+
+def join(words):
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def needs(task, me):
+    """List what on a task waits on the person, one line each."""
+    if task["archived"]:
+        return []
+    out = [shared_need(s) for s in task["shared"]]
+    merged = [p for p in task["prs"] if pr_state(p) == "MERGED"]
+    waiting = [k for k in task["tickets"] if (k.get("live") or {}).get("category") in ("new", "indeterminate")]
+    # A merged PR flags only the tickets it names (Jira keys in its title or branch) or closes.
+    claims = lambda p, k: (k["url"].lower() in [u.lower() for u in p["live"].get("closes", [])] if k.get("github")
+                           else k["key"] in p["live"].get("names", []))
+    flagged = [(k, [p for p in merged if claims(p, k)]) for k in waiting]
+    flagged = [(k, ps) for k, ps in flagged if ps]
+    if flagged:
+        # One line per status; "#9" instead of "owner/repo#9" only when every GitHub ref on the task shares a repo.
+        refs = [i for i in task["prs"] + task["tickets"] if i.get("repo")]
+        short = len({i["repo"] for i in refs}) == 1 and all(i.get("repo") for k, ps in flagged for i in [k, *ps])
+        name = lambda i: f"#{i['number']}" if short else i["key"] if "key" in i else pr_label(i)
+        by_status = {}
+        for k, ps in flagged:
+            keys, prs = by_status.setdefault(k["live"]["status"], ([], []))
+            keys.append(name(k))
+            prs.extend(n for n in map(name, ps) if n not in prs)
+        for status, (keys, prs) in by_status.items():
+            out.append(f"{join(keys)} {'is' if len(keys) == 1 else 'are'} still {status} but "
+                       f"{join(prs)} {'is' if len(prs) == 1 else 'are'} merged")
+    for p in task["prs"]:
+        live = p.get("live") or {}
+        if live.get("state") != "OPEN":
+            continue
+        if me and live["author"].lower() == me.lower():
+            waiting_threads = len(unanswered(p, me))
+            if waiting_threads:
+                out.append(unanswered_need(p, waiting_threads))
+            if live["review"] == "APPROVED" and live["ci"] in ("passing", "none") and not live["draft"]:
+                out.append(f"{pr_label(p)} is approved and ready to merge")
+        elif me and me.lower() in (r.lower() for r in live["requested"]):
+            out.append(f"{pr_label(p)} by {live['author']} asks for your review")
+    # A ticket whose status hasn't been read (no twg, or not refreshed yet) may still be open.
+    unknown = [k for k in task["tickets"] if not k.get("live")]
+    if (merged and not waiting and not unknown and all(pr_state(p) in ("MERGED", "CLOSED") for p in task["prs"])
+            and STAGES.index(task["stage"]) < STAGES.index("deploy")):
+        out.append("all PRs are merged; move the task to deploy or done")
+    return out
+
+
+def shared_need(s):
+    return f"{s['space']} shares its checkout {tilde(s['folder'])} with task {s['task']}"
+
+
+def age(stamp):
+    if not stamp:
+        return "never refreshed"
+    secs = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(stamp)).total_seconds()
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= size:
+            return f"refreshed {int(secs // size)}{unit} ago"
+    return "refreshed just now"
+
+
+def cmd_refresh(args):
+    errors = refresh([args.task] if args.task else None)
+    for e in errors:
+        print(e, file=sys.stderr)
+    return 1 if errors else 0
+
+
+def cmd_status(args):
+    scope = [args.task] if args.task else None
+    errors = refresh(scope) if args.refresh else refresh(scope, open_prs_only=True) if args.refresh_prs else []
+    me = load_state().get("github_login")
+    # When the files were read, so a reader can tell which of two results is newer.
+    read_at = time.time() * 1000
+    tasks = [t for t in all_tasks() if (args.all or not t["archived"]) and (not args.task or t["id"] == args.task)]
+    # A task that can't be read is missing from the list, so say why where the panel shows errors.
+    errors = sorted(set(errors) | set(UNREADABLE.values()))
+    rows = [{**t, "prs": [{**p, "unanswered": len(unanswered(p, me))} for p in t["prs"]], "short": short_name(t), "color": task_color(t), "stale": any(i.get("error") for kind in ("tickets", "prs") for i in t[kind]),
+             "needs": needs(t, me),
+             # Which needs line belongs to which PR, so the panel can offer Fix on it.
+             "reviews": [{"need": unanswered_need(p, n), "pr": p["url"], "repo": p["repo"], "number": p["number"],
+                          "head_repo": (p.get("live") or {}).get("head_repo") or p["repo"]}
+                         for p in t["prs"] for n in [len(unanswered(p, me))] if n and not t["archived"]],
+             # Which needs line is a shared checkout, so the panel can offer New checkout on it.
+             "checkouts": [{"need": shared_need(s), "folder": s["folder"]} for s in t["shared"]
+                           if not t["archived"] and not s["folder"].endswith(f"-task-{t['id']}")]}
+            for t in tasks]
+    rows.sort(key=lambda r: (not r["needs"], -r["id"]))
+    if args.json:
+        json.dump({"tasks": rows, "errors": errors, "github_login": me, "tasks_dir": tasks_dir(), "read_at": read_at},
+                  sys.stdout, indent=2)
+        print()
+    else:
+        if not rows:
+            print("No open tasks.")
+        for r in rows:
+            stale = ", stale" if r["stale"] else ""
+            flag = "  (archived)" if r["archived"] else ""
+            print(f"{r['id']:>4}  {r['stage']:<8} {r['title']}{flag}  ({age(r.get('refreshed'))}{stale})")
+            for n in r["needs"]:
+                print(f"        ! {n}")
+        for e in errors:
+            print(e, file=sys.stderr)
+    return 1 if errors else 0
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="flow", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("new", help="create a task and print its id")
+    s.add_argument("title")
+    s.add_argument("--notes")
+    s.add_argument("--stage", choices=STAGES, default="plan")
+    s.set_defaults(func=cmd_new)
+
+    s = sub.add_parser("tasks", help="list tasks (archived ones hidden)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--all", action="store_true", help="include archived tasks")
+    g.add_argument("--archived", action="store_true", help="only archived tasks")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_tasks)
+
+    s = sub.add_parser("show", help="show one task")
+    s.add_argument("id", type=int)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("edit", help="change a task's title, notes, stage, short name or color")
+    s.add_argument("id", type=int)
+    s.add_argument("--title")
+    s.add_argument("--notes")
+    s.add_argument("--stage", choices=STAGES)
+    s.add_argument("--short", help="a few words for the sidebar's group header; empty for the title's first words")
+    s.add_argument("--color", choices=COLORS, help="the task's mark color, one of Herdr's space colors")
+    s.set_defaults(func=cmd_edit)
+
+    for name, value in (("archive", True), ("unarchive", False)):
+        s = sub.add_parser(name, help=f"{name} a task")
+        s.add_argument("id", type=int)
+        s.set_defaults(func=lambda a, v=value: set_archived(a.id, v))
+
+    for name, func, what in (("link", cmd_link, "link a PR, ticket or doc to a task"),
+                             ("unlink", cmd_unlink, "unlink a PR, ticket or doc from a task")):
+        s = sub.add_parser(name, help=what)
+        s.add_argument("--task", type=int)
+        s.add_argument("--by", choices=SOURCES, default="command", help=argparse.SUPPRESS)
+        s.add_argument("ref", help="GitHub PR or issue link, Jira key or link, URL, or file path")
+        s.set_defaults(func=func)
+
+    for name, func, what in (("attach", cmd_attach, "attach a Herdr space to a task, moving it from any other task"),
+                             ("detach", cmd_detach, "detach a Herdr space from a task")):
+        s = sub.add_parser(name, help=what)
+        s.add_argument("--task", type=int)
+        s.add_argument("--by", choices=SOURCES, default="command", help=argparse.SUPPRESS)
+        s.add_argument("space", nargs="?", help="the space's id or name (default: this terminal's space)")
+        s.set_defaults(func=func)
+
+    s = sub.add_parser("checkout", help="make a checkout of a folder's repository for a task and open a space there")
+    s.add_argument("--task", type=int)
+    s.add_argument("--by", choices=SOURCES, default="command", help=argparse.SUPPRESS)
+    s.add_argument("folder", help="a folder in the checkout the task shares")
+    s.set_defaults(func=cmd_checkout)
+
+    s = sub.add_parser("comments", help="print a PR's review threads that wait on you, read live")
+    s.add_argument("--task", type=int)
+    s.add_argument("--json", action="store_true")
+    s.add_argument("pr", help="a PR link, or its number (#n or owner/repo#n) on the task")
+    s.set_defaults(func=cmd_comments)
+
+    s = sub.add_parser("refresh", help="fetch live ticket and PR status with twg and gh")
+    s.add_argument("--task", type=int)
+    s.set_defaults(func=cmd_refresh)
+
+    s = sub.add_parser("status", help="show what needs you, tasks that need you first")
+    s.add_argument("--task", type=int)
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--refresh", action="store_true", help="refresh tickets and PRs first")
+    g.add_argument("--refresh-prs", action="store_true", help="refresh only PRs not yet merged or closed first")
+    s.add_argument("--all", action="store_true", help="include archived tasks")
+    s.add_argument("--json", action="store_true", help="each task in full, with its needs and stale flag")
+    s.set_defaults(func=cmd_status)
+
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        return args.func(args) or 0
+    except FlowError as e:
+        print(f"flow: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
