@@ -1,6 +1,6 @@
 # Flow spec
 
-Status: step 1 approved and built 2026-12-18 (deploy steps removed the same day, GitHub issues added as tickets). Step 2 approved 2026-12-18 and built 2026-12-19 (#8–#11, with new spaces from a task, task colors, and fold all added while building). Step 3 approved and built 2026-12-19 (#19–#21, with review before push, other tasks' code, and hardening of Fix and flow-review added while building). Requirement 42 (install.sh checks `twg` and `gh`) approved 2026-12-19 (task 5), and the spec brought in line with what was built the same day. Problem, Spec and Split merged into one Plan stage, approved and built 2026-12-21 (task 3). Step 4 approved 2026-12-29 (task 5) and its skill written the same day. Later steps are outlines, to be specified before they are built.
+Status: step 1 approved and built 2026-12-18 (deploy steps removed the same day, GitHub issues added as tickets). Step 2 approved 2026-12-18 and built 2026-12-19 (#8–#11, with new spaces from a task, task colors, and fold all added while building). Step 3 approved and built 2026-12-19 (#19–#21, with review before push, other tasks' code, and hardening of Fix and flow-review added while building). Requirement 42 (install.sh checks `twg` and `gh`) approved 2026-12-19 (task 5), and the spec brought in line with what was built the same day. Problem, Spec and Split merged into one Plan stage, approved and built 2026-12-21 (task 3). Step 4 approved 2026-12-29 (task 5) and its skill written the same day. Step 5 proposed 2026-12-31 (issue #1), not approved. Later steps are outlines, to be specified before they are built.
 
 ## Problem
 
@@ -169,6 +169,80 @@ A task's tickets can be worked through without the person there, as long as what
 - On a task with three open issues in one repository, `/auto-dev` opens three draft PRs in one stack, each showing only its own ticket's change, all linked to the task, without asking anything on the way.
 - A ticket that leaves a real choice open yields a Proposed ADR in its PR, linked to the task and listed in the report.
 - A ticket that needs access the agent doesn't have is skipped with its reason, and the tickets that don't depend on it still get PRs.
+
+### Step 5: Agents on connected machines (proposed)
+
+**Not approved yet; nothing here is built.** Agents often work on another machine that Herdr is connected to. Their links and changes have to reach the person's tasks, which live on the computer with the Herdr window. That computer is called **home** below, and a connected machine **remote**.
+
+**Where tasks live**
+
+51. Tasks are kept only at home: one list, one set of ids. A task can have spaces on several machines. At home `flow` reads and writes tasks directly, as in steps 1 to 4, whether or not the window is open.
+52. On a remote machine `flow` never changes a task itself. A command that would (`link`, `unlink`, `attach`, `detach`, `edit`, `archive`, `unarchive`) checks what it can there, such as the form of a link, adds an event to a queue on that machine, and prints "queued for <home>" with the event's id.
+53. Home always starts the exchange, over Herdr's own connection; a remote machine never connects to home and holds no sign-in for it. The Tasks button runs `flow exchange <machine>` at home when a machine connects, every 15 seconds while the window is visible, and every minute while it is hidden. `flow exchange` reaches the machine with `hc exec --on <machine>`, passing data on standard input, and finds `flow` in the usual folders when that machine's PATH is short.
+
+**Which one a computer is**
+
+54. `flow role` prints `home` or `remote`, kept in `~/.config/herdr-flow/role.json`. Neither a running window nor an installed `herdr-app` decides it.
+    - The Tasks button, which runs only in a window with Flow's layout, marks its computer home if it has no role.
+    - The first exchange marks a machine with no role remote. It refuses one that is home, and the panel says so once.
+    - A computer with no role yet acts as home, as today.
+    - `flow role home` or `flow role remote` changes it by hand.
+
+**Events**
+
+55. An event has a unique id, its place in the queue, the time, the terminal, and the command's arguments. An exchange has two parts: home takes the waiting events and applies them in order; then it sends back each one's result with a new copy, and only then does the remote machine remove those events.
+56. Home saves an event's id in the task file in the same write as its change. After a connection lost midway the same events are taken again, and those already applied only get their result sent again. Home drops an id once the remote machine no longer lists that event. An event that touches two tasks (attaching moves a space) writes the target task last, with the id. Exchanges with one machine never overlap.
+57. An event that can't be applied (no such task, task archived, not linked) is reported back with the reason and doesn't hold up the ones after it. `flow events` lists waiting and refused events; the next `flow` command from the same terminal prints its new refusals first. Results are kept for 7 days.
+58. `--wait [seconds]` on a queued command (30 by default) waits for the result, prints it, and exits with an error if it was refused or hasn't come; one that hasn't come stays queued.
+59. `flow new` on a remote machine asks home to create the task, always waits as in 58, and prints the new id. If no answer comes it says the request is queued, prints no id, and exits with an error; `flow events` shows the id later.
+60. With the window closed or the connection down, events wait without limit and the copy ages. `flow` at home keeps working.
+
+**The copy**
+
+61. After applying events, home sends a read-only copy of its open tasks, readable only by the person's account on that machine. If nothing changed it sends only the time. Archived tasks are left out.
+    - A task with a space on that machine is sent with its links, live status and needs, notes included.
+    - Any other task is sent with only its id, title, short name, stage and the names of its spaces, enough to link to it by id.
+62. `flow tasks`, `show` and `status` on a remote machine read the copy and say how old it is ("as of 20 seconds ago, from <home>"), also in `--json`. Events still waiting are listed below it, not mixed into it. Without a copy they say that home hasn't connected yet.
+63. Without `--task`, the task is the one that lists the terminal's space in the copy, or in an attach still waiting from that machine, so `flow attach --task 8` followed by `flow link <url>` works at once. The event names that task, so a later move of the space doesn't redirect it.
+
+**Two homes**
+
+64. A home has a random id, and a name (its host name, or `flow role home --name <name>`). A remote machine keeps a queue, results and a copy for each home, and an exchange touches only its own. With one home, `--task 8` is enough. With more, a task is given as `<home>/8`; without `--task`, the terminal's space decides if exactly one home's copy lists it. Otherwise `flow` lists the choices and queues nothing. `flow homes` lists them, and `flow homes forget <name>` removes one, refusing while it has waiting events unless `--force` is given.
+
+**What else changes**
+
+65. **Files.** A path linked on a remote machine is checked and made absolute there, and saved with that machine's name, so the same path on two machines is two docs. The panel shows it as `box:~/docs/spec.md`. Clicking it says where the file is; nothing is copied.
+66. **Spaces.** `attach` on a remote machine takes the space's id and name from herdr-core when no window is open there. Home saves it as `spaces()` names it (`box/<id>`); the copy gives that machine its own ids.
+67. **Checkouts.** `flow checkout` on a remote machine makes the checkout at once, then queues a request for home to open a space there and attach it. New checkout and Fix in the panel also work for a task's remote spaces on machines that have `flow`, running there.
+68. **Refreshing.** Ticket and PR status is read only at home, with its `gh` and `twg`. `flow refresh` on a remote machine asks home for one and waits up to 2 minutes for the new copy.
+69. **Skills.** These need an answer at once, and get it:
+    - `flow-review`: `flow comments` reads GitHub on the machine it runs on, with that machine's `gh`; nothing is queued. A number instead of a link is looked up in the copy.
+    - `auto-dev`: it starts with `flow refresh`, and stops and tells the person if that fails, since the ticket list may be old. Its PR and ADR links are queued; before its final report it runs `flow events` and lists any still waiting or refused.
+    - `flow`: reports a link as queued, not linked, and looks at refusals.
+70. **Tasks already saved on a remote machine** are left exactly as they are. `flow tasks --own` lists them there, and the panel says how many there are. `flow import <machine> <id>`, run by the person at home, copies one to a new id here, with its spaces and files marked as that machine's, and records where it came from so that it isn't imported twice. The original is never changed or deleted.
+71. Home checks an event as it checks a command typed there. An event can do only what 52, 59, 67 and 68 name; it can't delete a task, start an agent or run a program at home.
+
+**Changes to earlier requirements,** made when this step is approved: 5 (tasks are kept at home), 16 and 18 (queued on a remote machine), 24 (the task comes from the copy there), 38 (Fix on remote spaces), 41 (checkouts on remote machines).
+
+**Open choices**
+
+| | Choice | Recommended | Otherwise |
+|---|---|---|---|
+| A | `flow new` on a remote machine | Ask home and wait for the id (59) | Refuse, and tell the agent to ask the person |
+| B | What the copy holds | Full detail only for tasks with a space there (61) | Every open task in full, or titles only |
+| C | Deciding home or remote | A saved role, set by the window and the first exchange (54) | The person sets it by hand on each machine |
+| D | Two homes | A queue and copy for each (64) | One home per machine; a second is refused |
+| E | Tasks already on a remote machine | Import by hand, original kept (70) | Leave them, and recreate by hand |
+| F | Auto-detecting PRs in remote spaces | Later; agents link their own PRs | Have the remote machine report its branches in each exchange |
+
+**Done when**
+
+- In a space on a remote machine attached to task 8, an agent runs `flow link <url>` without `--task`; the PR appears on task 8 at home within 15 seconds, marked as added from that machine's terminal.
+- Cutting the connection after an event is applied but before its result is sent back leaves it applied once, and the next exchange clears it from the queue.
+- Linking to an archived task from a remote machine shows the reason there, and the events after it still apply.
+- With the window closed, links made on a remote machine wait, `flow show` there says how old its copy is, and both catch up when the window opens.
+- `flow new` on a remote machine creates the task at home, and no task file on that machine changes.
+- Two homes with a task 8 each get only the events meant for them.
 
 ### Later: automation on status changes (idea)
 
