@@ -17,7 +17,7 @@ The task is the id you were given. Without one, it is the task that lists your s
 
 This task is yours for the whole run, whatever task your space is attached to; "another task's code" below means any other task's.
 
-Run `flow refresh --task <id>`, then `flow show --json <id>`. Read each linked ticket from its source, since Flow keeps only a summary: `gh issue view <url> --json number,title,body,comments,labels,assignees,state` (without `--json`, `--comments` leaves the description out), or `twg jira workitem get <key> -o json`. Take every ticket except those that are:
+Run `flow refresh --task <id>`, then `flow show --json <id>`. On a connected machine (`flow role` prints `remote`) the refresh is done on the person's computer; if it says there is no answer yet, stop and tell the person, since the ticket list may be old. Also stop if the task has `partial` set: attach one of its spaces on this machine first. Read each linked ticket from its source, since Flow keeps only a summary: `gh issue view <url> --json number,title,body,comments,labels,assignees,state` (without `--json`, `--comments` leaves the description out), or `twg jira workitem get <key> -o json`. Take every ticket except those that are:
 
 - done or closed;
 - assigned, but not to the person: compare GitHub logins with `gh api user -q .login`, not the display names Flow shows, and Jira assignees with `twg whoami`. One of several assignees is enough;
@@ -136,6 +136,8 @@ An ADR is for choices that can be undone. Skip the ticket instead when it needs:
 Leave its work out of the stack. If it is worth keeping, commit it on its own local branch and don't push it; otherwise discard it, including new files. That is safe only because this checkout is the run's own. Then start the next ticket from the last branch that went into the stack. Skip the tickets that depend on it too, and carry on with the rest.
 
 ## 7. Report
+
+On a connected machine, run `flow events` first and list any link still waiting or refused.
 
 Finish with, for each repository:
 

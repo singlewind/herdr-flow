@@ -2,11 +2,12 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { agents, checking, exec, home, layout, machines, nextCommand, panes, props, run, settings, setShared, shared, spaces, theme, watchFolder, window } from "herdr";
-import { STAGES, data, findNode, flow, hasOpenPrs, load, needCount, tasksDir, warn } from "./data.js";
+import { STAGES, data, exchange, execOn, findNode, flow, hasOpenPrs, learnRole, load, machineState, needCount, reachable, tasksDir, warn } from "./data.js";
 
 const REFRESH_MS = 5 * 60 * 1000;
 const PR_REFRESH_MS = 60 * 1000;
 const FOCUS_GAP_MS = 60 * 1000;
+const EXCHANGE_MS = 15 * 1000;
 const ICON = "mods/workspace-chrome/circle-check.svg";
 
 function panelShowsTasks() {
@@ -48,6 +49,11 @@ function swatch(t, x, size = 12) {
   return div().size(size).flex_none().rounded(4).bg(t[x.color] ?? t.ansi6);
 }
 
+// A doc as flow names it: a file on another machine starts with the machine.
+function docName(d) {
+  return d.machine ? `${d.machine}:${d.ref}` : d.ref;
+}
+
 function prLabel(p) {
   return `${p.repo}#${p.number}`;
 }
@@ -86,9 +92,9 @@ function githubRepo(url) {
 
 // Every GitHub repository a folder's remotes point at, from whichever repository holds it most closely: a git clone
 // inside a jj repo is the clone, a jj repo without .git inside a git clone is the jj repo.
-async function repos(folder) {
+async function repos(folder, on) {
   const run = async (cmd, args) => {
-    try { return await exec(cmd, args, { cwd: folder }); } catch { return { code: 1, stdout: "" }; }
+    try { return await execOn(on, cmd, args, { cwd: folder }); } catch { return { code: 1, stdout: "" }; }
   };
   const parse = r => r.code === 0 ? r.stdout.split("\n").map(line => githubRepo(line.trim().split(/\s+/)[1] ?? "")).filter(Boolean) : [];
   // --ignore-working-copy: never snapshot the working copy of an agent working there.
@@ -133,7 +139,7 @@ export default class Tasks extends View {
     this.view = props()?.view === "button" ? "button" : "panel";
     if (this.view === "button") return this.initButton(cx);
     // Kept across a re-created panel, so a task stays open.
-    try { this.open = Number(localStorage.getItem("open")) || null; } catch { this.open = null; }
+    try { const id = localStorage.getItem("open"); this.open = /^\d+$/.test(id ?? "") ? Number(id) : id || null; } catch { this.open = null; }
     this.editing = null;
     this.message = null;
     this.creating = false;
@@ -174,6 +180,12 @@ export default class Tasks extends View {
     if (checking()) return;
     this.wasShown = panelShowsTasks();
     this.wasActive = window()?.active ?? true;
+    cx.spawn(async cx => { await learnRole(); this.homeSet = data().role === "home"; cx.notify(); });
+    cx.timer.every(EXCHANGE_MS, cx => {
+      // Once a minute while the window can't be seen.
+      const due = window()?.visible !== false || Date.now() - (this.exchangedAt ?? 0) >= PR_REFRESH_MS - 5000;
+      if (due) this.exchangeAll(cx);
+    });
     cx.spawn(async cx => {
       // Local status first: it is quick and names the tasks folder ($FLOW_HOME) even when Jira or GitHub are slow.
       await load(false);
@@ -199,7 +211,25 @@ export default class Tasks extends View {
     cx.timer.every(3000, cx => this.noticeFocus(cx));
   }
 
+  // every: also machines that had no flow when last asked, or keep tasks of their own.
+  exchangeAll(cx, every = false) {
+    if (!this.homeSet) return;
+    this.exchangedAt = Date.now();
+    for (const m of reachable()) {
+      if (every || !["no-flow", "home"].includes(machineState(m)?.state)) cx.spawn(async cx => { await exchange(m); cx.notify(); });
+    }
+  }
+
+  // A machine that has just connected gets its exchange at once.
+  noticeMachines(cx) {
+    if (!this.homeSet) return;
+    const ready = reachable();
+    for (const m of ready) if (!this.ready?.has(m)) cx.spawn(async cx => { await exchange(m); cx.notify(); });
+    this.ready = new Set(ready);
+  }
+
   refreshAll(cx) {
+    this.exchangeAll(cx, true);
     cx.spawn(async cx => { await load(true); cx.notify(); });
   }
 
@@ -263,6 +293,7 @@ export default class Tasks extends View {
   renderButton(t, cx) {
     const { tasks } = data();
     if (!checking()) {
+      this.noticeMachines(cx);
       this.claimSpaces(cx);
       this.detachClosed(tasks, cx);
     }
@@ -303,7 +334,10 @@ export default class Tasks extends View {
     const title = this.newInput.value().trim();
     if (!title) return;
     cx.spawn(async cx => {
-      const r = await this.act(["new", "--", title], cx, { clear: this.newInput });
+      // On a computer that works for another, flow waits for the id; less long than Herdr lets a command run.
+      const r = await this.act(["new", "--wait=20", "--", title], cx, { clear: this.newInput });
+      // Asked for but not answered yet: entering it again would make a second one.
+      if (/still queued/.test(r.stderr ?? "")) this.newInput.set_value("");
       if (r.code === 0) {
         this.show(Number(r.stdout.trim()));
         this.creating = false;
@@ -364,8 +398,8 @@ export default class Tasks extends View {
   }
 
   // Start Claude Code on a PR's review comments, in a folder of the task's spaces that has the PR's repository checked out.
-  // One review agent per PR: while one runs, its tab is shown again instead. Only this computer's spaces: install.sh puts flow and the
-  // flow-review skill only here.
+  // One review agent per PR: while one runs, its tab is shown again instead. This computer's spaces first, then those on
+  // machines that have flow, which come with the flow-review skill.
   async fixReview(x, review, cx) {
     if (fixing.has(review.pr)) return;
     fixing.add(review.pr);
@@ -390,13 +424,14 @@ export default class Tasks extends View {
       }
       // A fork PR's branch lives in the head repository, so a checkout of either one will do.
       const want = new Set([review.repo, review.head_repo].filter(Boolean).map(r => r.toLowerCase()));
-      for (const sp of attached.filter(sp => !sp.machine)) {
+      const usable = sp => !sp.machine || machineState(sp.machine)?.state === "ok";
+      for (const sp of [...attached.filter(sp => !sp.machine), ...attached.filter(sp => sp.machine && usable(sp))]) {
         const tabs = new Set(sp.tabs.map(tab => tab.id));
         const own = panes().filter(p => tabs.has(p.tab) && p.cwd);
         const ordered = [...own.filter(p => p.focused), ...own.filter(p => !p.focused && p.branch), ...own.filter(p => !p.focused && !p.branch)];
         const folders = [...new Set([...ordered.map(p => p.cwd), sp.folder || null].filter(Boolean))];
         for (const folder of folders) {
-          if (!(await repos(folder)).some(r => want.has(r))) continue;
+          if (!(await repos(folder, sp.machine)).some(r => want.has(r))) continue;
           this.fixNote = null;
           // A tab left from an agent that has exited keeps its output, under a name that no longer matches.
           for (const { tab } of tabNamed) run("tab.rename", { id: tab.id, name: `${name} (ended)` });
@@ -405,8 +440,9 @@ export default class Tasks extends View {
           return;
         }
       }
-      const remote = attached.some(sp => sp.machine) ? " on this computer (Fix doesn't run on remote machines)" : "";
-      this.fixNote = { pr: review.pr, text: `No attached space${remote} has ${review.repo} checked out` };
+      const without = [...new Set(attached.filter(sp => !usable(sp)).map(sp => sp.machine))];
+      const note = without.length ? ` (not looked at: ${without.join(", ")}, where flow can't be reached)` : "";
+      this.fixNote = { pr: review.pr, text: `No attached space has ${review.repo} checked out${note}` };
       cx.notify();
     } finally {
       fixing.delete(review.pr);
@@ -493,7 +529,14 @@ export default class Tasks extends View {
           .child("Every open space is already attached.")))));
   }
 
-  openLink(target) {
+  openLink(target, cx) {
+    // A file on another machine can't be opened from here.
+    const there = /^([^/]+):(\/(?!\/).*)$/.exec(target);
+    if (there) {
+      this.message = `${there[2]} is a file on ${there[1]}; open it there`;
+      cx.notify();
+      return;
+    }
     exec("open", [target]).catch(() => {});
   }
 
@@ -537,7 +580,10 @@ export default class Tasks extends View {
 
   renderList(tasks, t) {
     const { errors: flowErrors = [], prErrors = [], warnings = [], failed, busy } = data();
-    const errors = [...new Set([...flowErrors, ...prErrors, ...warnings])];
+    const states = reachable().map(m => [m, machineState(m)]).filter(([, s]) => s);
+    const errors = [...new Set([...flowErrors, ...prErrors, ...warnings, ...states.filter(([, s]) => s.state === "error").map(([, s]) => s.error)])];
+    const notes = states.flatMap(([m, s]) => s.state === "home" ? [`${m} keeps its own tasks, so its agents can't change these.`]
+      : s.own?.length ? [`${m} has ${plural(s.own.length, "task")} of its own (${s.own.map(n => `#${n}`).join(", ")}). To copy one here: flow import ${m} ${s.own[0]}`] : []);
     const shown = tasks.filter(x => this.showArchived || !x.archived);
     const refreshed = lastRefresh(tasks.filter(x => !x.archived));
     const problem = failed ?? (errors.length ? errors.join("\n") : null);
@@ -546,6 +592,8 @@ export default class Tasks extends View {
       try { localStorage.setItem("archived", this.showArchived ? "1" : "0"); } catch {}
       cx.notify();
     };
+    if (data().role === "remote")
+      notes.unshift("This computer works on tasks kept on another one: this is a copy, and changes wait for it. To keep tasks here instead: flow role home, then restart Herdr");
     return v_flex().flex_1().min_h(0)
       .child(this.header(t, div().font_medium().child("Tasks"), [
         this.iconButton("tasks-archived", svg("mods/workspace-chrome/archive.svg").size(14),
@@ -570,7 +618,8 @@ export default class Tasks extends View {
       .child(v_flex().id("tasks-list").flex_1().min_h(0).overflow_y_scrollbar().px(6).pb(10).gap(2)
         .children(shown.map(x => this.row(x, t)))
         .when(!shown.length, el => el.child(div().p(8).text_size(12).text_color(t.dim)
-          .child(tasks.length ? "No open tasks. Archived ones are hidden." : "No tasks yet. + starts one."))));
+          .child(tasks.length ? "No open tasks. Archived ones are hidden." : "No tasks yet. + starts one.")))
+        .children(notes.map(n => div().px(8).pt(8).text_size(11).text_color(t.dim).child(n))));
   }
 
   row(x, t) {
@@ -643,7 +692,7 @@ export default class Tasks extends View {
       cx => cx.spawn(async cx => { await this.act(["unlink", "--task", id, "--", ref], cx); }), t);
     const item = (key, target, source, lines) => h_flex().id(`item-${key}`).gap(6).items_start().px(6).py(4).rounded(7)
       .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(`${target}\n${sourceText(source)}`)
-      .on_click(() => this.openLink(target))
+      .on_click((_e, cx) => this.openLink(target, cx))
       .child(v_flex().flex_1().min_w(0).gap(1).children(lines))
       .child(unlink(key, key));
     const mono = settings().font_family;
@@ -681,7 +730,7 @@ export default class Tasks extends View {
       ]);
     });
     const short = ref => ref.startsWith(home() + "/") ? "~" + ref.slice(home().length) : ref;
-    const docs = x.docs.map(d => item(d.ref, d.ref, d.added, [div().truncate().text_color(t.accent).child(short(d.ref))]));
+    const docs = x.docs.map(d => item(docName(d), docName(d), d.added, [div().truncate().text_color(t.accent).child(short(docName(d)))]));
 
     const spaceRows = this.spaceRows(x, t, id);
 

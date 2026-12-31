@@ -5,15 +5,19 @@ import concurrent.futures
 import contextlib
 import datetime
 import fcntl
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import parse_qs, urlparse
+import uuid
+from urllib.parse import parse_qs, quote, urlparse
 
 STAGES = ["plan", "build", "deploy", "done"]
 SOURCES = ["command", "panel", "auto"]
@@ -57,6 +61,12 @@ CI_FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FA
 CI_PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 TOOL_TIMEOUT = 60
 CHECKOUT_TIMEOUT = 150
+WAIT = 30
+REFRESH_WAIT = 120
+KEEP_RESULTS = 7 * 86400
+# A machine's herdr-core may have been started with a short PATH, without ~/.local/bin, where install.sh puts flow.
+ON_MACHINE = ('PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin"; '
+              'command -v "$1" >/dev/null || exit 127; exec "$@"')
 
 
 class FlowError(Exception):
@@ -139,19 +149,47 @@ def load(tid):
         raise FlowError(f"can't read {tilde(task_path(tid))}: {e}") from None
 
 
-def save(task, touch=True):
-    if touch:
-        task["updated"] = now()
-    fd, tmp = tempfile.mkstemp(dir=tasks_dir(), suffix=".tmp")
+def write_json(path, value):
+    """Write a file whole or not at all, readable only by the person."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
     with os.fdopen(fd, "w") as f:
-        json.dump(task, f, indent=2)
+        json.dump(value, f, indent=2)
         f.write("\n")
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, task_path(task["id"]))
+    os.replace(tmp, path)
 
 
-def source(by):
+def read_json(path):
+    """A file's object; empty when missing or unreadable."""
+    try:
+        with open(path) as f:
+            value = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def save(task, touch=True, args=None):
+    """args: the command that changes the task. One sent by another machine leaves its event's id in the same write,
+    so taking the event again never applies it twice."""
+    if touch:
+        task["updated"] = now()
+    event = getattr(args, "event", None)
+    if event:
+        task.setdefault("events", []).append(event)
+    write_json(task_path(task["id"]), task)
+
+
+def save_event(task, args):
+    """Keep the id of an event that found nothing to change, so it can't undo a later change when it comes again."""
+    if getattr(args, "event", None):
+        save(task, touch=False, args=args)
+
+
+def source(by, args=None):
+    if getattr(args, "source", None):
+        return dict(args.source)
     src = {"by": by, "at": now()}
     if by == "command" and os.environ.get("HC_TERMINAL_ID"):
         src["terminal"] = os.environ["HC_TERMINAL_ID"]
@@ -200,7 +238,8 @@ def identity(kind, item):
         return f"{item['repo']}#{item['number']}".lower()
     if kind == "tickets":
         return item["key"].lower() if item.get("github") else item["key"]
-    return item["ref"]
+    # The same path on two machines is two files.
+    return f"{item['machine']}:{item['ref']}" if item.get("machine") else item["ref"]
 
 
 def find_short(task, ref):
@@ -260,9 +299,12 @@ def need_task(args):
     raise SystemExit(1)
 
 
-def cmd_new(args):
+def add_task(args, more=None):
+    """Save a new task with the next free id and return the id. more: given every task, the fields to set besides the
+    command's; it runs under the store's lock, so what it checks still holds when the task is saved."""
     with locked():
         tasks = all_tasks()
+        extra = more(tasks) if more else {}
         # From the file names, so an unreadable task's id is never reused and its file never replaced.
         names = os.listdir(tasks_dir()) if os.path.isdir(tasks_dir()) else []
         tid = max([int(n[:-5]) for n in names if re.fullmatch(r"[0-9]+\.json", n)], default=0) + 1
@@ -271,9 +313,13 @@ def cmd_new(args):
         color = min(COLORS, key=lambda c: (used.count(c), COLORS.index(c)))
         task = {"id": tid, "title": args.title, "notes": args.notes or "", "stage": args.stage, "color": color,
                 "archived": False, "created": stamp, "updated": stamp,
-                "docs": [], "tickets": [], "prs": [], "spaces": [], "ignored": []}
-        save(task)
-    print(tid)
+                "docs": [], "tickets": [], "prs": [], "spaces": [], "ignored": [], **extra}
+        save(task, args=args)
+    return tid
+
+
+def cmd_new(args):
+    print(add_task(args))
 
 
 def cmd_tasks(args):
@@ -321,25 +367,29 @@ def cmd_show(args):
         json.dump(t, sys.stdout, indent=2)
         print()
         return
+    print_task(t, open_spaces(quiet=True) if t["spaces"] else None, load_state().get("github_login"))
+
+
+def print_task(t, live, me):
+    """live: the spaces open now, or None when that isn't known."""
     print(f"{t['id']}  {t['title']}")
     print(f"stage: {t['stage']}{'  (archived)' if t['archived'] else ''}")
     if t["notes"]:
         print(f"notes: {t['notes']}")
     print(age(t.get("refreshed")))
     if t["spaces"]:
-        live = open_spaces(quiet=True)
         print("Spaces:")
         for sp in t["spaces"]:
             closed = "" if live is None or any(o["id"] == sp["id"] for o in live) else "  (closed)"
             print(f"  {sp['name']}  {sp['id']}{closed}  [{describe_source(sp['added'])}]")
-    for label, kind, name in (("Docs", "docs", lambda i: i["ref"]),
+    for label, kind, name in (("Docs", "docs", lambda i: identity("docs", i)),
                               ("Tickets", "tickets", ticket_line),
                               ("PRs", "prs", pr_line)):
         if t[kind]:
             print(f"{label}:")
             for item in t[kind]:
                 print(f"  {name(item)}  [{describe_source(item['added'])}]")
-                waiting = len(unanswered(item, load_state().get("github_login"))) if kind == "prs" else 0
+                waiting = item.get("unanswered", len(unanswered(item, me))) if kind == "prs" else 0
                 if waiting:
                     print(f"    {waiting} unanswered review comment{'' if waiting == 1 else 's'} (flow comments {pr_label(item)})")
                 if item.get("error"):
@@ -356,7 +406,7 @@ def cmd_comments(args):
         ref = args.pr if "#" in args.pr else f"#{args.pr}"
         if not PR_SHORT.match(ref):
             raise FlowError(f"{args.pr!r} is not a PR link or number (#n or owner/repo#n)")
-        task = load(need_task(args))
+        task = copied_task(*pick_task(args)) if is_remote() else load(need_task(args))
         kind, fields = find_short(task, ref)
         if kind != "prs":
             raise FlowError(f"{args.pr!r} is an issue, not a PR, on task {task['id']}")
@@ -401,27 +451,37 @@ def cmd_edit(args):
         for field in ("title", "notes", "stage", "short", "color"):
             if getattr(args, field) is not None:
                 t[field] = getattr(args, field)
-        save(t)
+        save(t, args=args)
 
 
-def set_archived(tid, value):
+def set_archived(args, value):
     with locked():
-        t = load(tid)
+        t = load(args.id)
         t["archived"] = value
-        save(t)
+        save(t, args=args)
+
+
+def remote_file(args):
+    """The doc an event names by its path on the machine it came from, as parse_ref gives it; else None."""
+    path = getattr(args, "path", None)
+    if not path:
+        return None
+    doc = {"ref": path, "machine": args.machine, "on": args.event["from"]}
+    return "docs", identity("docs", doc), doc
 
 
 def cmd_link(args):
     tid = need_task(args)
-    kind, ident, fields = parse_ref(args.ref)
+    kind, ident, fields = remote_file(args) or parse_ref(args.ref)
     with locked():
         t = load(tid)
         if any(identity(kind, i) == ident for i in t[kind]):
+            save_event(t, args)
             print(f"already linked to task {tid}: {args.ref}")
             return
         t["ignored"] = [x for x in t["ignored"] if x != f"{kind}:{ident}"]
-        t[kind].append({**fields, "added": source(args.by)})
-        save(t)
+        t[kind].append({**fields, "added": source(args.by, args)})
+        save(t, args=args)
     print(f"linked to task {tid}: {args.ref}")
 
 
@@ -429,14 +489,16 @@ def cmd_unlink(args):
     tid = need_task(args)
     with locked():
         t = load(tid)
+        # An event names a doc exactly: by its path on its machine, or as home knows it.
+        exact = remote_file(args) or (("docs", args.doc, None) if getattr(args, "doc", None) else None)
         try:
-            kind, ident, _ = parse_ref(args.ref)
+            kind, ident, _ = exact or parse_ref(args.ref)
         except FlowError:
             kind, ident = "docs", os.path.abspath(os.path.expanduser(args.ref))
-        if PR_SHORT.match(args.ref.strip()):
+        if not exact and PR_SHORT.match(args.ref.strip()):
             kind, item = find_short(t, args.ref)
             ident = identity(kind, item)
-        if any(d["ref"] == args.ref.strip() for d in t["docs"]):
+        if not exact and any(identity("docs", d) == args.ref.strip() for d in t["docs"]):
             # A link saved as a doc before Flow knew its kind unlinks by its exact text, before any ticket or PR it names.
             kind, ident = "docs", args.ref.strip()
         kept = [i for i in t[kind] if identity(kind, i) != ident]
@@ -445,7 +507,7 @@ def cmd_unlink(args):
         t[kind] = kept
         if f"{kind}:{ident}" not in t["ignored"]:
             t["ignored"].append(f"{kind}:{ident}")
-        save(t)
+        save(t, args=args)
     print(f"unlinked from task {tid}: {args.ref}")
 
 
@@ -482,15 +544,16 @@ def cmd_attach(args):
     found = find_space(ref, open_spaces())
     if not found:
         raise FlowError(f"no open Herdr space {ref!r}; `herdr-app ls` lists them")
-    attach_space(tid, found, args.by)
+    attach_space(tid, found, args)
 
 
-def attach_space(tid, found, by):
+def attach_space(tid, found, args):
     with locked():
         t = load(tid)
         if t["archived"]:
             raise FlowError(f"task {tid} is archived")
         if any(sp["id"] == found["id"] for sp in t["spaces"]):
+            save_event(t, args)
             print(f"already attached to task {tid}: {found['name']}")
             return
         for other in all_tasks():
@@ -499,8 +562,10 @@ def attach_space(tid, found, by):
                 save(other)
                 print(f"moved from task {other['id']}: {found['name']}")
         t["spaces"].append({"id": found["id"], "name": found["name"], "machine": found.get("machine"),
-                            "added": source(by)})
-        save(t)
+                            **({"on": args.event["from"]} if getattr(args, "event", None) else {}),
+                            "added": source(args.by, args)})
+        # Last, so an event cut short before this is applied in full when it is taken again.
+        save(t, args=args)
     print(f"attached to task {tid}: {found['name']}")
 
 
@@ -508,11 +573,21 @@ def cmd_checkout(args):
     tid = need_task(args)
     if load(tid)["archived"]:
         raise FlowError(f"task {tid} is archived")
+    open_space(tid, make_checkout(tid, args), None, args)
+
+
+def make_checkout(tid, args, of=None):
+    """Make a checkout of args.folder's repository for the task beside it, and return its folder.
+
+    of: the home the task belongs to, when its number alone doesn't tell."""
     found = repo_root(os.path.expanduser(args.folder))
     if not found:
         raise FlowError(f"{args.folder} is not in a jj or git checkout")
     root, tool = found
-    dest = f"{re.sub(r'-task-[0-9]+$', '', root)}-task-{tid}"
+    # On a machine that works for several homes, a number alone could be either one's.
+    named = lambda name: re.sub(r"[^A-Za-z0-9_.]", "_", name) + "-"
+    known = "|".join(re.escape(named(h["name"])) for h in homes())
+    dest = f"{re.sub(rf'-task-(?:{known})?[0-9]+$', '', root)}-task-{named(of) if of else ''}{tid}"
     if dest == root:
         raise FlowError(f"{tilde(root)} is already task {tid}'s own checkout; New checkout on the other task "
                         "gives that one its own")
@@ -543,21 +618,35 @@ def cmd_checkout(args):
             run_tool(["git", "-C", root, "worktree", "prune"])
         raise FlowError(f"can't make {tilde(dest)}: {tool}: {first_line(err, f'exit {code}')}")
     print(f"made {tilde(dest)} beside {tilde(root)}")
+    return dest
+
+
+def open_space(tid, dest, machine, args):
+    """Open a Herdr space in folder dest on a machine (None: this one) and attach it to the task."""
+    where = f"made {tilde(dest)}" if not machine else f"{dest} is ready on {machine}"
     before = open_spaces(quiet=True)
     if before is None:
-        raise FlowError(f"made {tilde(dest)}, but Herdr isn't running: open a space there and run `flow attach` in it")
-    ids = {s["id"] for s in before}
-    run_tool(["herdr-app", "do", "space.new", "--name", os.path.basename(dest), "--folder", dest, "--machine", ""])
-    # space.new returns no id: the new space is the one in dest that wasn't open before.
-    for _ in range(20):
-        made = [s for s in open_spaces(quiet=True) or [] if s["id"] not in ids and not s.get("machine")
-                and os.path.realpath(os.path.expanduser(s.get("folder") or "")) == dest]
-        if made:
-            attach_space(tid, made[0], args.by)
-            return
-        time.sleep(0.5)
-    raise FlowError(f"made {tilde(dest)}, but couldn't find a new space there in Herdr: "
-                    "open one and run `flow attach` in it")
+        raise FlowError(f"{where}, but Herdr isn't running: open a space there and run `flow attach` in it")
+    def there(s):
+        folder = s.get("folder") or ""
+        if (s.get("machine") or None) != machine:
+            return False
+        return folder.rstrip("/") == dest if machine else os.path.realpath(os.path.expanduser(folder)) == dest
+    # An event cut short after opening the space finds it here when it is taken again.
+    made = [s for s in before if there(s)] if machine else []
+    if not made:
+        ids = {s["id"] for s in before}
+        run_tool(["herdr-app", "do", "space.new", "--name", os.path.basename(dest), "--folder", dest, "--machine", machine or ""])
+        # space.new returns no id: the new space is the one in dest that wasn't open before.
+        for _ in range(20):
+            made = [s for s in open_spaces(quiet=True) or [] if s["id"] not in ids and there(s)]
+            if made:
+                break
+            time.sleep(0.5)
+    if not made:
+        raise FlowError(f"{where}, but couldn't find a new space there in Herdr: "
+                        "open one and run `flow attach` in it")
+    attach_space(tid, made[0], args)
 
 
 def cmd_detach(args):
@@ -568,18 +657,20 @@ def cmd_detach(args):
     with locked():
         t = load(tid)
         # Closed spaces are gone from Herdr, so match the id or name saved on the task.
-        found = find_space(ref, t["spaces"])
+        machine = getattr(args, "machine", None)
+        found = (find_space(ref, t["spaces"]) if not machine else find_space(f"{machine}/{ref}", t["spaces"])
+                 or find_space(ref, [sp for sp in t["spaces"] if sp.get("machine") == machine]))
         if not found:
             raise FlowError(f"{ref!r} is not attached to task {tid}")
         t["spaces"] = [sp for sp in t["spaces"] if sp["id"] != found["id"]]
-        save(t)
+        save(t, args=args)
     print(f"detached from task {tid}: {found['name']}")
 
 
-def run_tool(argv, cwd=None, timeout=TOOL_TIMEOUT):
+def run_tool(argv, cwd=None, timeout=TOOL_TIMEOUT, stdin=None):
     """Run a tool, returning (exit code, stdout, stderr); a missing tool is exit 127."""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd, input=stdin)
     except (FileNotFoundError, NotADirectoryError):
         if cwd and not os.path.isdir(cwd):
             return 1, "", f"no folder {cwd}"
@@ -1168,6 +1259,32 @@ def cmd_refresh(args):
     return 1 if errors else 0
 
 
+def status_row(t, me):
+    """A task with what can be worked out from it: its needs, stale flag, short name and color."""
+    return {**t, "prs": [{**p, "unanswered": len(unanswered(p, me))} for p in t["prs"]],
+            "short": short_name(t), "color": task_color(t),
+            "stale": any(i.get("error") for kind in ("tickets", "prs") for i in t[kind]), "needs": needs(t, me),
+            # Which needs line belongs to which PR, so the panel can offer Fix on it.
+            "reviews": [{"need": unanswered_need(p, n), "pr": p["url"], "repo": p["repo"], "number": p["number"],
+                         "head_repo": (p.get("live") or {}).get("head_repo") or p["repo"]}
+                        for p in t["prs"] for n in [len(unanswered(p, me))] if n and not t["archived"]],
+            # Which needs line is a shared checkout, so the panel can offer New checkout on it.
+            "checkouts": [{"need": shared_need(s), "folder": s["folder"]} for s in t["shared"]
+                          if not t["archived"] and not s["folder"].endswith(f"-task-{t['id']}")]}
+
+
+def print_rows(rows):
+    if not rows:
+        print("No open tasks.")
+    for r in rows:
+        stale = ", stale" if r.get("stale") else ""
+        flag = "  (archived)" if r["archived"] else ""
+        seen = "" if r.get("partial") else f"  ({age(r.get('refreshed'))}{stale})"
+        print(f"{r['id']:>4}  {r['stage']:<8} {r['title']}{flag}{seen}")
+        for n in r.get("needs") or []:
+            print(f"        ! {n}")
+
+
 def cmd_status(args):
     scope = [args.task] if args.task else None
     errors = refresh(scope) if args.refresh else refresh(scope, open_prs_only=True) if args.refresh_prs else []
@@ -1177,33 +1294,846 @@ def cmd_status(args):
     tasks = [t for t in all_tasks() if (args.all or not t["archived"]) and (not args.task or t["id"] == args.task)]
     # A task that can't be read is missing from the list, so say why where the panel shows errors.
     errors = sorted(set(errors) | set(UNREADABLE.values()))
-    rows = [{**t, "prs": [{**p, "unanswered": len(unanswered(p, me))} for p in t["prs"]], "short": short_name(t), "color": task_color(t), "stale": any(i.get("error") for kind in ("tickets", "prs") for i in t[kind]),
-             "needs": needs(t, me),
-             # Which needs line belongs to which PR, so the panel can offer Fix on it.
-             "reviews": [{"need": unanswered_need(p, n), "pr": p["url"], "repo": p["repo"], "number": p["number"],
-                          "head_repo": (p.get("live") or {}).get("head_repo") or p["repo"]}
-                         for p in t["prs"] for n in [len(unanswered(p, me))] if n and not t["archived"]],
-             # Which needs line is a shared checkout, so the panel can offer New checkout on it.
-             "checkouts": [{"need": shared_need(s), "folder": s["folder"]} for s in t["shared"]
-                           if not t["archived"] and not s["folder"].endswith(f"-task-{t['id']}")]}
-            for t in tasks]
+    rows = [status_row(t, me) for t in tasks]
     rows.sort(key=lambda r: (not r["needs"], -r["id"]))
     if args.json:
         json.dump({"tasks": rows, "errors": errors, "github_login": me, "tasks_dir": tasks_dir(), "read_at": read_at},
                   sys.stdout, indent=2)
         print()
     else:
-        if not rows:
-            print("No open tasks.")
-        for r in rows:
-            stale = ", stale" if r["stale"] else ""
-            flag = "  (archived)" if r["archived"] else ""
-            print(f"{r['id']:>4}  {r['stage']:<8} {r['title']}{flag}  ({age(r.get('refreshed'))}{stale})")
-            for n in r["needs"]:
-                print(f"        ! {n}")
+        print_rows(rows)
         for e in errors:
             print(e, file=sys.stderr)
     return 1 if errors else 0
+
+
+# --- Connected machines ---
+#
+# Tasks are kept on one computer, home. On a machine it connects to (remote), flow queues changes as events and reads a
+# copy of the tasks. Home runs `flow exchange <machine>`: it takes the events, applies them, and gives back results and
+# a new copy. A remote machine keeps, per home, homes/<home id>/{home,copy}.json, queue/ and results/.
+
+QUEUED = ["new", "edit", "archive", "unarchive", "link", "unlink", "attach", "detach", "checkout", "refresh"]
+
+
+def role_path():
+    return os.path.join(home(), "role.json")
+
+
+def is_remote():
+    return read_json(role_path()).get("role") == "remote"
+
+
+def set_role(role, name=None):
+    """Save this computer's role, keeping its id and name."""
+    old = read_json(role_path())
+    new = {"role": role, "id": old.get("id") or uuid.uuid4().hex,
+           "name": name or old.get("name") or socket.gethostname().split(".")[0] or "home"}
+    if new != old:
+        os.makedirs(home(), exist_ok=True)
+        write_json(role_path(), new)
+    return new
+
+
+def cmd_role(args):
+    if args.name is not None and not re.fullmatch(r"[^/\s]+", args.name):
+        raise FlowError("a name can't be empty or hold a space or /")
+    if args.name and (args.role or read_json(role_path()).get("role")) != "home":
+        raise FlowError("only a home has a name: flow role home --name <name>")
+    current = read_json(role_path()).get("role")
+    left = sum(len(waiting(h)) for h in homes())
+    if args.role == "home" and current == "remote" and left and not (args.if_unset or args.force):
+        raise FlowError(f"{left} queued change{' waits' if left == 1 else 's wait'} for another computer and would never reach it "
+                        "(flow events lists them); --force switches anyway")
+    if args.role and not (args.if_unset and current):
+        current = set_role(args.role)["role"]
+    if args.name:
+        set_role("home", args.name)
+    print(current or "home")
+
+
+def task_ref(text):
+    """A task id, or <home>/<id> on a machine that works for several homes."""
+    m = re.fullmatch(r"(?:([^/]+)/)?([0-9]+)", text)
+    if not m:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a task id")
+    return text if m.group(1) else int(text)
+
+
+def own_ref(args):
+    """At home, take <home>/<id> as an id when it names this home."""
+    for field in ("task", "id"):
+        ref = getattr(args, field, None)
+        if isinstance(ref, str):
+            name, tid = ref.split("/")
+            if name != read_json(role_path()).get("name"):
+                raise FlowError(f"tasks are kept on this computer, not on {name}; use {tid}")
+            setattr(args, field, int(tid))
+
+
+def core_layout():
+    """The spaces in the layout this machine's herdr-core keeps, as Herdr stores them; None when it can't be read."""
+    ask = {"jsonrpc": "2.0", "id": 1, "method": "doc.get", "params": {"name": "herdr-app"}}
+    _, out, _ = run_tool(["hc", "connect"], timeout=10, stdin=json.dumps(ask) + "\n")
+    try:
+        # Other lines may be news about terminals.
+        reply = next(r for r in map(json.loads, filter(str.strip, out.splitlines())) if r.get("id") == 1)
+        return [sp for sp in reply["result"]["value"]["spaces"] if sp["id"]]
+    except (StopIteration, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def core_spaces():
+    """This machine's own spaces from the layout its herdr-core keeps, for a machine whose Herdr window is on another
+    computer. Shaped like `herdr-app ls`; None when the core can't be asked or keeps no layout."""
+    def terminals(node):
+        address = (node.get("content") or {}).get("terminal")
+        return ([address] if address else []) + [a for child in node.get("children") or [] for a in terminals(child)]
+    try:
+        found = []
+        for sp in core_layout():
+            name, folder = sp.get("name"), sp.get("folder") or ""
+            if not name:
+                # As Herdr does for a space nobody named: where its first terminal is now.
+                first = next((a for tab in sp.get("tabs") or [] for a in terminals(tab.get("root") or {})), None)
+                now_in = (first and terminal_folder(first)) or folder or os.path.expanduser("~")
+                top = repo_root(now_in)
+                name = os.path.basename(tilde(top[0] if top else now_in).rstrip("/")) or now_in
+            found.append({"id": sp["id"], "name": name, "folder": folder, "machine": None})
+        return found
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+# On a remote machine
+
+def homes():
+    """The homes this machine works for, each with its folder."""
+    top = os.path.join(home(), "homes")
+    names = sorted(os.listdir(top)) if os.path.isdir(top) else []
+    found = [{**read_json(os.path.join(top, n, "home.json")), "dir": os.path.join(top, n)} for n in names]
+    return sorted((h for h in found if h.get("id")), key=lambda h: (h["name"], h["id"]))
+
+
+def home_folder(info):
+    """The folder kept for a home, made on its first exchange."""
+    if not re.fullmatch(r"[0-9a-f]{32}", str(info.get("id"))):
+        raise FlowError("the exchange names no home")
+    where = os.path.join(home(), "homes", info["id"])
+    for sub in ("queue", "results"):
+        os.makedirs(os.path.join(where, sub), mode=0o700, exist_ok=True)
+    known = {"id": info["id"], "name": str(info.get("name") or "home")}
+    if read_json(os.path.join(where, "home.json")) != known:
+        write_json(os.path.join(where, "home.json"), known)
+    return where
+
+
+def waiting(h):
+    """The home's queued events, oldest first."""
+    folder = os.path.join(h["dir"], "queue")
+    names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
+    return [e for n in names for e in [read_json(os.path.join(folder, n))] if e.get("id")]
+
+
+def results(h):
+    folder = os.path.join(h["dir"], "results")
+    found = [read_json(os.path.join(folder, n)) for n in os.listdir(folder) if n.endswith(".json")]
+    return sorted((r for r in found if r.get("event")), key=lambda r: r["at"])
+
+
+def copy_of(h):
+    return read_json(os.path.join(h["dir"], "copy.json"))
+
+
+def copy_age(h):
+    at = copy_of(h).get("received")
+    return None if at is None else max(0, int(time.time() - at))
+
+
+def since(secs):
+    if secs is None:
+        return "no copy of its tasks yet"
+    for unit, size in (("days", 86400), ("hours", 3600), ("minutes", 60)):
+        if secs >= 2 * size:
+            return f"as of {secs // size} {unit} ago"
+    return f"as of {secs} seconds ago"
+
+
+def need_homes():
+    found = homes()
+    if not found:
+        raise FlowError("this machine's tasks are kept on another computer, which hasn't connected yet")
+    return found
+
+
+def which(h, tid):
+    """How to write a task's id here: with its home when there are several."""
+    return f"{h['name']}/{tid}" if len(homes()) > 1 else str(tid)
+
+
+def space_task(h, space):
+    """The task a space of this machine is on, counting attaches and detaches still waiting; None if none."""
+    owner = next((t["id"] for t in copy_of(h).get("tasks") or []
+                  if not t.get("partial") and any(sp["id"] == space for sp in t["spaces"])), None)
+    for e in waiting(h):
+        a = e["args"]
+        if e["cmd"] == "attach" and a["space"] == space:
+            owner = e["task"]
+        elif e["cmd"] == "detach" and a["space"] == space and owner == e["task"]:
+            owner = None
+    return owner
+
+
+def pick_task(args):
+    """The home and task id a command on this machine means."""
+    ref = getattr(args, "task", None) if getattr(args, "task", None) is not None else getattr(args, "id", None)
+    found = need_homes()
+    if isinstance(ref, str):
+        name, tid = ref.split("/")
+        found = [h for h in found if name == h["name"] or len(name) >= 6 and h["id"].startswith(name)]
+        if len(found) != 1:
+            raise FlowError(f"{'no home' if not found else 'more than one home'} is called {name}: "
+                            + ", ".join(f"{h['name']} ({h['id'][:8]})" for h in homes()))
+        return found[0], int(tid)
+    if ref is not None:
+        if len(found) > 1:
+            raise FlowError(f"which computer's task {ref}? " + " or ".join(f"{h['name']}/{ref}" for h in found))
+        return found[0], ref
+    space = terminal_space()
+    on = [(h, tid) for h in found for tid in [space_task(h, space)] if tid is not None] if space else []
+    if len(on) == 1:
+        return on[0]
+    why = ("not run in a Herdr terminal" if not space else "this terminal's space is on a task of more than one computer"
+           if on else "this terminal's space is on no task")
+    print(f"flow {args.cmd} needs --task <id> ({why}). Open tasks:", file=sys.stderr)
+    for h in found:
+        print_copy(h, out=sys.stderr)
+    raise SystemExit(1)
+
+
+def copied_task(h, tid):
+    task = next((t for t in copy_of(h).get("tasks") or [] if t["id"] == tid), None)
+    if not task:
+        raise FlowError(f"no open task {tid} in {h['name']}'s copy ({since(copy_age(h))})")
+    return {"docs": [], "tickets": [], "prs": [], "notes": "", **task}
+
+
+def describe(e):
+    a = e["args"] if isinstance(e.get("args"), dict) else {}
+    what = a.get("path") or a.get("doc") or a.get("ref") or a.get("title") or a.get("name") or a.get("space") or a.get("folder") or ""
+    if e["cmd"] == "edit":
+        what = " ".join(f"--{k}" for k in a)
+    return " ".join(str(w) for w in (e.get("cmd"), what, f"(task {e['task']})" if e.get("task") else "") if w)
+
+
+def print_copy(h, out=sys.stdout):
+    print(f"{h['name']}, {since(copy_age(h))}:", file=out)
+    print_tasks(copy_of(h).get("tasks") or [], out=out)
+    print_waiting(h, out)
+
+
+def print_waiting(h, out=sys.stdout, tid=None):
+    left = [e for e in waiting(h) if tid is None or e.get("task") == tid]
+    if left:
+        print(f"Waiting for {h['name']}:", file=out)
+        for e in left:
+            print(f"  {e['id'][:8]}  {describe(e)}", file=out)
+
+
+def queue(h, cmd, tid, args, wait=None):
+    """Add an event for home; with wait, give its answer. Returns the exit code."""
+    event = {"id": uuid.uuid4().hex, "at": now(), "terminal": os.environ.get("HC_TERMINAL_ID") or None,
+             "cmd": cmd, "task": tid, "args": args}
+    folder = os.path.join(h["dir"], "queue")
+    with locked():
+        last = max([int(n.split("-")[0]) for n in os.listdir(folder) if re.match(r"[0-9]+-", n)], default=0)
+        write_json(os.path.join(folder, f"{last + 1:09d}-{event['id']}.json"), event)
+    if wait is not None:
+        return wait_for(h, event, wait)
+    print(f"queued for {h['name']}: {describe(event)}  [event {event['id'][:8]}]")
+    return 0
+
+
+def wait_for(h, event, wait):
+    """Give home's answer to an event once it comes; the exit code."""
+    path = os.path.join(h["dir"], "results", f"{event['id']}.json")
+    until = time.monotonic() + wait
+    while True:
+        done = read_json(path)
+        if done:
+            with locked():
+                write_json(path, {**done, "seen": True})
+            print(done["message"], file=sys.stdout if done["ok"] else sys.stderr)
+            return 0 if done["ok"] else 1
+        if time.monotonic() >= until:
+            break
+        time.sleep(0.25)
+    print(f"flow: no answer from {h['name']} yet; still queued: {describe(event)}  [event {event['id'][:8]}]. "
+          "`flow events` shows what became of it", file=sys.stderr)
+    return 1
+
+
+def remote_new(args):
+    found = need_homes()
+    if len(found) > 1:
+        raise FlowError("this machine works for several computers; create the task on the one that should keep it")
+    return queue(found[0], "new", None, {"title": args.title, "notes": args.notes, "stage": args.stage},
+                 WAIT if args.wait is None else args.wait)
+
+
+def remote_edit(args):
+    fields = {f: getattr(args, f) for f in ("title", "notes", "stage", "short", "color") if getattr(args, f) is not None}
+    if not fields:
+        raise FlowError("nothing to change: give --title, --notes, --short, --color or --stage")
+    h, tid = pick_task(args)
+    return queue(h, "edit", tid, fields, args.wait)
+
+
+def remote_archive(args):
+    h, tid = pick_task(args)
+    return queue(h, args.cmd, tid, {}, args.wait)
+
+
+def remote_link(args):
+    ref = args.ref.strip()
+    try:
+        kind, ident, _ = parse_ref(ref)
+        change = {"path": ident} if kind == "docs" and "://" not in ref else {"ref": ref}
+    except FlowError:
+        if args.cmd == "link":
+            raise
+        # Something linked before: a short name (#7), or a file that is gone since.
+        change = {"ref": ref} if PR_SHORT.match(ref) else {"path": os.path.abspath(os.path.expanduser(ref))}
+    h, tid = pick_task(args)
+    elsewhere = re.fullmatch(r"([^/:]+):(/(?!/).*)", ref)
+    if args.cmd == "unlink" and elsewhere:
+        # A file on another machine, as `flow show` names it here; home knows its own by the path alone.
+        change = {"doc": elsewhere.group(2) if elsewhere.group(1) == h["name"] else ref}
+    return queue(h, args.cmd, tid, change, args.wait)
+
+
+def remote_attach(args):
+    ref = args.space or terminal_space()
+    if not ref:
+        raise FlowError(f"give a space id or name, or run flow {args.cmd} in the Herdr space to {args.cmd}")
+    h, tid = pick_task(args)
+    mine = [s for s in (open_spaces(quiet=True) or core_spaces() or []) if not s.get("machine")]
+    found = find_space(ref, mine)
+    if args.cmd == "attach":
+        if not found:
+            raise FlowError(f"no open Herdr space {ref!r} on this machine")
+        return queue(h, "attach", tid, {"space": found["id"], "name": found["name"]}, args.wait)
+    return queue(h, "detach", tid, {"space": found["id"] if found else ref}, args.wait)
+
+
+def remote_checkout(args):
+    h, tid = pick_task(args)
+    # Before touching the disk: home would refuse a task it doesn't have, or an archived one.
+    copied_task(h, tid)
+    return queue(h, "open", tid, {"folder": make_checkout(tid, args, h["name"] if len(homes()) > 1 else None)}, args.wait)
+
+
+def remote_refresh(args):
+    found = need_homes()
+    if args.task is None and len(found) > 1:
+        raise FlowError("give --task: this machine works for several computers")
+    h, tid = pick_task(args) if args.task is not None else (found[0], None)
+    wait = REFRESH_WAIT if getattr(args, "wait", None) is None else args.wait
+    # One already asked for will do, so asking again while home is away doesn't pile them up.
+    asked = next((e for e in waiting(h) if e.get("cmd") == "refresh" and e.get("task") == tid), None)
+    return wait_for(h, asked, wait) if asked else queue(h, "refresh", tid, {}, wait)
+
+
+def stamp(h):
+    return {"home": h["name"], "age_seconds": copy_age(h)}
+
+
+def dump(value):
+    json.dump(value, sys.stdout, indent=2)
+    print()
+
+
+def remote_tasks(args):
+    if args.own:
+        return cmd_tasks(args)
+    if args.archived:
+        raise FlowError("archived tasks aren't copied to this machine")
+    if args.json:
+        return dump([{**t, "copy": stamp(h)} for h in need_homes() for t in copy_of(h).get("tasks") or []])
+    for h in need_homes():
+        print_copy(h)
+
+
+def remote_show(args):
+    h, tid = pick_task(args)
+    t = copied_task(h, tid)
+    left = [e for e in waiting(h) if e.get("task") == tid]
+    if args.json:
+        return dump({**t, "copy": stamp(h), "waiting": left})
+    print(f"{h['name']}'s task, {since(copy_age(h))}")
+    if t.get("partial"):
+        print(summary_line(t))
+        if t["spaces"]:
+            print("Spaces: " + ", ".join(f"{sp['name']} on {sp['machine']}" for sp in t["spaces"]))
+        print("Its links are sent only when one of its spaces is on this machine.")
+    else:
+        print_task(t, None, None)
+    print_waiting(h, tid=tid)
+
+
+def remote_status(args):
+    # --json is what a Tasks panel on this computer asks for, every minute: it reads the copy, which home keeps fresh.
+    code = remote_refresh(args) if (args.refresh or args.refresh_prs) and not args.json else 0
+    found = need_homes()
+    only = None
+    if args.task is not None:
+        h, only = pick_task(args)
+        found = [h]
+    rows = {h["id"]: [t for t in copy_of(h).get("tasks") or [] if only in (None, t["id"])] for h in found}
+    if args.json:
+        # The fields `flow status` gives at home, for a Tasks panel on a computer that works for another.
+        blank = {"notes": "", "docs": [], "tickets": [], "prs": [], "needs": [], "reviews": [], "checkouts": [], "stale": False}
+        # With several homes a number isn't enough to give back to flow.
+        dump({"tasks": [{**blank, **t, "id": which(h, t["id"]) if len(homes()) > 1 else t["id"], "copy": stamp(h)} for h in found for t in rows[h["id"]]],
+              # What was refused of changes made outside a terminal, in that panel, for long enough to be read.
+              "errors": [f"{h['name']} refused: {describe(r['event'])}: {r['message']}" for h in found for r in results(h)
+                         if not r["ok"] and not r["event"].get("terminal") and time.time() - r["at"] < 600],
+              "github_login": None, "tasks_dir": tasks_dir(), "read_at": time.time() * 1000,
+              "copies": [stamp(h) for h in found], "waiting": [e for h in found for e in waiting(h)]})
+        return code
+    for h in found:
+        print(f"{h['name']}, {since(copy_age(h))}:")
+        print_rows(rows[h["id"]])
+        print_waiting(h, tid=only)
+    return code
+
+
+def cmd_events(args):
+    found = homes()
+    if not is_remote():
+        found = [h for h in found if waiting(h)]
+        print("Tasks are kept on this computer, so changes are made at once."
+              + (" These were queued before it was:" if found else ""), file=sys.stderr if args.json else sys.stdout)
+    if args.json:
+        dump([{"home": h["name"], "waiting": waiting(h), "refused": [r for r in results(h) if not r["ok"]],
+               "applied": [r for r in results(h) if r["ok"]]} for h in found])
+        return
+    for h in found:
+        print_waiting(h)
+        # A request whose answer came after its command gave up, such as a new task's id.
+        late = [r for r in results(h) if r["ok"] and r["event"]["cmd"] == "new"]
+        for title, rows in ((f"Created by {h['name']}", late), (f"Refused by {h['name']}", [r for r in results(h) if not r["ok"]])):
+            if rows:
+                print(f"{title}:")
+                for r in rows:
+                    print(f"  {r['event']['id'][:8]}  {describe(r['event'])}: {r['message']}")
+    if is_remote() and not any(waiting(h) for h in found):
+        print("Nothing is waiting.")
+
+
+def tell_refused():
+    """Say once what home refused of what this terminal queued earlier."""
+    terminal = os.environ.get("HC_TERMINAL_ID") or None
+    for h in homes():
+        for r in results(h):
+            if r["ok"] or r.get("seen") or r["event"].get("terminal") != terminal:
+                continue
+            print(f"flow: {h['name']} refused: {describe(r['event'])}: {r['message']}", file=sys.stderr)
+            with locked():
+                write_json(os.path.join(h["dir"], "results", f"{r['event']['id']}.json"), {**r, "seen": True})
+
+
+def cmd_homes(args):
+    found = homes()
+    if args.action == "forget":
+        gone = [h for h in found if args.name and (h["name"] == args.name or len(args.name) >= 6 and h["id"].startswith(args.name))]
+        if len(gone) != 1:
+            raise FlowError(f"{'no home' if not gone else 'more than one home'} matches {args.name!r}")
+        with locked():
+            left = len(waiting(gone[0]))
+            if left and not args.force:
+                raise FlowError(f"{left} event{'' if left == 1 else 's'} still wait for {gone[0]['name']}; --force drops them")
+            shutil.rmtree(gone[0]["dir"])
+        print(f"forgot {gone[0]['name']}")
+        return
+    if not found:
+        print("No other computer keeps tasks for this machine." if not is_remote() else "No home has connected yet.")
+    for h in found:
+        print(f"{h['name']}  {h['id'][:8]}  {since(copy_age(h))}, {len(waiting(h))} waiting")
+
+
+REMOTE = {"new": remote_new, "edit": remote_edit, "archive": remote_archive, "unarchive": remote_archive,
+          "link": remote_link, "unlink": remote_link, "attach": remote_attach, "detach": remote_attach,
+          "checkout": remote_checkout, "refresh": remote_refresh, "tasks": remote_tasks, "show": remote_show,
+          "status": remote_status}
+
+
+def run_remote(args):
+    if args.cmd == "import" or args.cmd == "exchange" and not args.step:
+        raise FlowError(f"run flow {args.cmd} on the computer that keeps the tasks")
+    if args.cmd not in ("exchange", "role", "homes") and not getattr(args, "json", False):
+        tell_refused()
+    return REMOTE.get(args.cmd, args.func)(args)
+
+
+def exchange_step(step):
+    """The remote machine's half of an exchange: home's `flow exchange` runs it here, with JSON on standard input."""
+    asked = json.load(sys.stdin)
+    live = [sp["id"] for sp in core_layout() or []]
+    if step == "own":
+        return dump({"id": own_id(), "spaces": live, "tasks": all_tasks()})
+    if read_json(role_path()).get("role") == "home":
+        return dump({"role": "home"})
+    with locked():
+        me = set_role("remote")
+        h = {"dir": home_folder(asked["home"])}
+        if step == "take":
+            return dump({"role": "remote", "id": me["id"], "events": waiting(h), "digest": copy_of(h).get("digest"),
+                         "spaces": live, "own": [t["id"] for t in all_tasks()]})
+        files = {n.split("-", 1)[1]: os.path.join(h["dir"], "queue", n) for n in os.listdir(os.path.join(h["dir"], "queue"))
+                 if re.fullmatch(r"[0-9]+-[0-9a-f]+\.json", n)}
+        for r in asked["results"]:
+            path = files.get(f"{r['id']}.json")
+            if path:
+                # The result first: an event without one would be lost to whoever queued it.
+                write_json(os.path.join(h["dir"], "results", f"{r['id']}.json"),
+                           {"event": read_json(path), "ok": r["ok"], "message": r["message"], "at": time.time()})
+                os.remove(path)
+        old = copy_of(h)
+        if asked.get("tasks") is not None:
+            old = {"digest": asked["digest"], "tasks": asked["tasks"]}
+        write_json(os.path.join(h["dir"], "copy.json"), {**old, "received": time.time()})
+        for r in results(h):
+            if time.time() - r["at"] > KEEP_RESULTS:
+                os.remove(os.path.join(h["dir"], "results", f"{r['event']['id']}.json"))
+        return dump({"ok": True})
+
+
+def own_id():
+    """This machine's id, without giving it a role."""
+    role = read_json(role_path())
+    if not role.get("id"):
+        role["id"] = uuid.uuid4().hex
+        os.makedirs(home(), exist_ok=True)
+        write_json(role_path(), role)
+    return role["id"]
+
+
+# At home
+
+class NoFlow(FlowError):
+    pass
+
+
+def ask(machine, step, value):
+    """Run one step of an exchange on a machine over Herdr's connection to it."""
+    code, out, err = run_tool(["hc", "exec", "--on", machine, "-i", "--timeout", "60", "sh", "-c", ON_MACHINE, "sh",
+                               "flow", "exchange", f"--{step}"], timeout=75, stdin=json.dumps(value))
+    if code == 127 and "not installed" not in err:
+        raise NoFlow(f"flow is not installed on {machine}")
+    try:
+        answer = json.loads(out)
+    except ValueError:
+        answer = None
+    if code != 0 or not isinstance(answer, dict) or "error" in answer:
+        for text in (out, err):
+            try:
+                raise FlowError(f"can't reach flow on {machine}: {json.loads(text)['error']['message']}")
+            except (ValueError, KeyError, TypeError):
+                pass
+        # An older flow prints its usage before the error.
+        last = next((line for line in err.splitlines() if ": error: " in line), err)
+        raise FlowError(f"can't reach flow on {machine}: {first_line(last, f'exit {code}')}")
+    return answer
+
+
+def apply_event(e, machine, remote_id):
+    """Apply one event from a machine as its command would be here; (whether it was applied, what to tell the agent)."""
+    try:
+        cmd, tid, a = e["cmd"], e.get("task"), e["args"]
+        text = lambda k: a[k] if isinstance(a.get(k), str) and a[k] else None
+        src = {"by": "command", "at": str(e.get("at") or now())}
+        if e.get("terminal"):
+            src["terminal"] = f"{machine}/{e['terminal']}"
+        args = argparse.Namespace(cmd=cmd, task=tid, id=tid, by="command", source=src, machine=machine,
+                                  event={"id": e["id"], "from": remote_id})
+        if cmd == "new":
+            stage = a.get("stage") or "plan"
+            if not text("title") or stage not in STAGES:
+                raise FlowError("a new task needs a title and a known stage")
+            args.title, args.notes, args.stage = text("title"), text("notes"), stage
+            return True, str(add_task(args))
+        if type(tid) is not int:
+            raise FlowError("the event names no task")
+        if load(tid)["archived"] and cmd not in ("archive", "unarchive"):
+            raise FlowError(f"task {tid} is archived")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            if cmd == "edit":
+                for f in ("title", "notes", "stage", "short", "color"):
+                    setattr(args, f, a[f] if isinstance(a.get(f), str) else None)
+                if args.stage not in (None, *STAGES) or args.color not in (None, *COLORS) or args.title == "":
+                    raise FlowError("an unknown stage or color, or an empty title")
+                cmd_edit(args)
+            elif cmd in ("archive", "unarchive"):
+                set_archived(args, cmd == "archive")
+            elif cmd in ("link", "unlink"):
+                args.path, args.doc = text("path"), text("doc") if cmd == "unlink" else None
+                args.ref = args.path or args.doc or text("ref")
+                if not args.ref or cmd == "link" and not args.path and "://" not in args.ref and not TICKET_KEY.match(args.ref):
+                    raise FlowError("the event names no link")
+                (cmd_link if cmd == "link" else cmd_unlink)(args)
+            elif cmd == "attach" and text("space"):
+                attach_space(tid, {"id": f"{machine}/{a['space']}", "name": text("name") or a["space"], "machine": machine}, args)
+            elif cmd == "detach" and text("space"):
+                args.space = a["space"]
+                cmd_detach(args)
+            elif cmd == "open" and (text("folder") or "").startswith("/"):
+                open_space(tid, a["folder"].rstrip("/"), machine, args)
+            else:
+                raise FlowError(f"this computer's flow can't apply {cmd!r}")
+        return True, out.getvalue().strip() or f"{cmd}: done on task {tid}"
+    except FlowError as err:
+        return False, str(err)
+    except (KeyError, TypeError, ValueError, AttributeError) as err:
+        return False, f"unreadable event: {err!r}"
+
+
+def copy_for(remote_id, name):
+    """The open tasks as a machine may see them: in full with a space there, else only enough to name them."""
+    me = load_state().get("github_login")
+    out = []
+    for t in all_tasks():
+        if t["archived"]:
+            continue
+        spaces = [{**sp, "id": sp["id"].split("/", 1)[-1], "machine": None} if sp.get("on") == remote_id
+                  else {**sp, "id": sp["id"] if sp.get("machine") else f"{name}/{sp['id']}", "machine": sp.get("machine") or name}
+                  for sp in t["spaces"]]
+        if all(sp["machine"] for sp in spaces):
+            out.append({"id": t["id"], "title": t["title"], "short": short_name(t), "color": task_color(t), "stage": t["stage"], "archived": False,
+                        "partial": True, "spaces": [{"id": sp["id"], "name": sp["name"], "machine": sp["machine"]} for sp in spaces]})
+            continue
+        row = {k: v for k, v in status_row(t, me).items() if k not in ("events", "ignored", "shared", "checkouts", "origin")}
+        # Reviewers' words are read from GitHub when needed; the count is enough here.
+        row["prs"] = [{**p, "live": {k: v for k, v in p["live"].items() if k != "threads"}} if p.get("live") else p
+                      for p in row["prs"]]
+        row["docs"] = [d if "://" in d["ref"] else {**d, "machine": None if d.get("on") == remote_id else d.get("machine") or name}
+                       for d in t["docs"]]
+        out.append({**row, "spaces": spaces})
+    return sorted(out, key=lambda r: (not r.get("needs"), -r["id"]))
+
+
+def exchange(machine):
+    """Take a machine's events, apply them, and give back their results with a new copy of the tasks."""
+    me = set_role("home")
+    who = {"home": {"id": me["id"], "name": me["name"]}}
+    got = ask(machine, "take", who)
+    if got.get("role") == "home":
+        return {"state": "home"}
+    remote_id = str(got["id"])
+    # One machine can be connected under two names; its events and tasks are the same ones.
+    with exchanging(remote_id) as free:
+        return settle(machine, known_as(machine, remote_id, set(got.get("spaces") or [])), remote_id, who, got) if free else {"state": "busy"}
+
+
+def known_as(machine, remote_id, live):
+    """Bring tasks up to date with a machine reached as `machine`, and return the name they know it by.
+
+    Herdr's names can change, swap, or be two for one machine, so a space or file from a machine keeps that machine's
+    own id in `on`. live: the ids of the spaces open there; they are random, so they tell a machine even when its id is
+    new (flow's folder there was lost). Everything is worked out afresh each time, so being cut short does no harm."""
+    path = os.path.join(home(), "machines.json")
+    with locked():
+        saved = read_json(path)
+        names = {**saved, machine: remote_id}
+        use = machine
+        if sum(r == remote_id for r in names.values()) > 1:
+            listed = machine_names()
+            if listed is not None:
+                names = {n: r for n, r in names.items() if r != remote_id or n == machine or n in listed}
+            # The first name stays while it is connected, so two names don't take turns.
+            use = next(n for n, r in names.items() if r == remote_id and (n == machine or listed is None or listed.get(n)))
+        if names != saved:
+            write_json(path, names)
+        tasks = all_tasks()
+        before = {t["id"]: json.dumps(t) for t in tasks}
+        bare = lambda sp: sp["id"].split("/", 1)[-1]
+        ours = lambda x: x.get("machine") and (x.get("on") == remote_id or x["machine"] == machine and not x.get("on"))
+        was, latest = set(), {}
+        for t in tasks:
+            for sp in t["spaces"]:
+                if ours(sp) or sp.get("machine") and bare(sp) in live:
+                    was.add(sp.get("on"))
+                    sp.update(id=f"{use}/{bare(sp)}", machine=use, on=remote_id)
+                    # Attached again under a new name before this: the latest one counts.
+                    if sp["id"] not in latest or sp["added"]["at"] >= latest[sp["id"]]["added"]["at"]:
+                        latest[sp["id"]] = sp
+        # An id its spaces no longer go by, and no connected name either, was this machine's before.
+        lost = was - {None, remote_id} - set(names.values())
+        for t in tasks:
+            t["spaces"] = [sp for sp in t["spaces"] if sp.get("on") != remote_id or latest[sp["id"]] is sp]
+            seen, docs = set(), []
+            for d in t["docs"]:
+                if ours(d) or d.get("on") in lost:
+                    d.update(machine=use, on=remote_id)
+                if identity("docs", d) not in seen:
+                    seen.add(identity("docs", d))
+                    docs.append(d)
+            t["docs"] = docs
+            if json.dumps(t) != before[t["id"]]:
+                save(t, touch=False)
+    return use
+
+
+def machine_names():
+    """Herdr's machines by name, with whether each is connected; None when they can't be listed."""
+    code, out, _ = run_tool(["hc", "machine", "ls", "--json"], timeout=10)
+    try:
+        return {m["name"]: m.get("state", "connected") == "connected" for m in json.loads(out)["machines"]} if code == 0 else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def refusals(remote_id, change=None):
+    """Events of a machine refused so far that it may still list, by id, with why; change: what to keep instead."""
+    path = os.path.join(home(), "refused.json")
+    with locked():
+        every = read_json(path)
+        mine = every.get(remote_id) or {}
+        if change is not None and change != mine:
+            write_json(path, {**every, remote_id: change})
+    return mine
+
+
+def settle(machine, name, remote_id, who, got):
+    """The part of an exchange after taking the events. machine: how to reach it now; name: what tasks call it."""
+    events = [e for e in got["events"] if isinstance(e, dict) and re.fullmatch(r"[0-9a-f]{32}", str(e.get("id")))]
+    listed = {e["id"] for e in events}
+    applied = {}
+    with locked():
+        for t in all_tasks():
+            mine = [x for x in t.get("events", []) if x["from"] == remote_id]
+            applied.update({x["id"]: t["id"] for x in mine})
+            # The machine no longer lists it, so it has the result and won't send it again.
+            if any(x["id"] not in listed for x in mine):
+                t["events"] = [x for x in t["events"] if x["from"] != remote_id or x["id"] in listed]
+                save(t, touch=False)
+    refused = {i: why for i, why in refusals(remote_id).items() if i in listed}
+    refusals(remote_id, refused)
+    done, refreshes = [], []
+    for e in events:
+        if e.get("cmd") == "refresh":
+            refreshes.append(e)
+            continue
+        if e["id"] in applied:
+            ok, message = True, str(applied[e["id"]]) if e.get("cmd") == "new" else f"applied to task {applied[e['id']]}"
+        elif e["id"] in refused:
+            # Judged once: the task may have changed since, and the answer is on its way.
+            ok, message = False, refused[e["id"]]
+        else:
+            ok, message = apply_event(e, name, remote_id)
+            if not ok:
+                refused[e["id"]] = message
+                refusals(remote_id, refused)
+        done.append({"id": e["id"], "ok": ok, "message": message})
+    give(machine, remote_id, who, done, got.get("digest"))
+    if refreshes:
+        # Slow, and Herdr may stop a command that runs long, so in a process of its own. While it runs, later exchanges
+        # still list these events and start another, which finds this one at work and leaves.
+        wanted = {e["id"]: e.get("task") for e in refreshes}
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "exchange", "--answer", json.dumps(
+            {"machine": machine, "remote_id": remote_id, "who": who, "wanted": wanted})], start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    imported = {t["origin"]["id"] for t in all_tasks() if (t.get("origin") or {}).get("from") == remote_id}
+    return {"state": "ok", "applied": sum(r["ok"] for r in done), "refused": sum(not r["ok"] for r in done),
+            "own": [i for i in got.get("own") or [] if i not in imported]}
+
+
+def give(machine, remote_id, who, done, had=None):
+    tasks = copy_for(remote_id, who["home"]["name"])
+    digest = hashlib.sha256(json.dumps(tasks, sort_keys=True).encode()).hexdigest()
+    ask(machine, "give", {**who, "results": done, "digest": digest, "tasks": None if digest == had else tasks})
+
+
+def answer_refreshes(machine, remote_id, who, wanted):
+    """Do the refreshes a machine asked for, answering each as soon as it is done. wanted: event id to task id."""
+    with exchanging(f"refresh-{remote_id}") as free:
+        for tid in dict.fromkeys(wanted.values()) if free else ():
+            try:
+                if tid is not None and (type(tid) is not int or load(tid)["archived"]):
+                    raise FlowError(f"task {tid} is archived" if type(tid) is int else "the event names no task")
+                errors = refresh(None if tid is None else [tid])
+                answer = {"ok": not errors, "message": "\n".join(["refreshed", *errors])}
+            except FlowError as e:
+                answer = {"ok": False, "message": str(e)}
+            with exchanging(remote_id, wait=True):
+                give(machine, remote_id, who, [{"id": i, **answer} for i, t in wanted.items() if t == tid])
+
+
+@contextlib.contextmanager
+def exchanging(machine, wait=False):
+    """Keep exchanges with one machine from overlapping; gives False when one is already running, unless told to wait."""
+    os.makedirs(home(), exist_ok=True)
+    with open(os.path.join(home(), f".exchange-{quote(machine, safe='')}.lock"), "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+def cmd_exchange(args):
+    if args.step:
+        return exchange_step(args.step)
+    if args.answer:
+        return answer_refreshes(**json.loads(args.answer))
+    if not args.machine:
+        raise FlowError("give a connected machine; `hc machine ls` lists them")
+    with exchanging(args.machine) as free:
+        try:
+            r = exchange(args.machine) if free else {"state": "busy"}
+        except NoFlow as e:
+            r = {"state": "no-flow", "error": str(e)}
+        except FlowError as e:
+            r = {"state": "error", "error": str(e)}
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            r = {"state": "error", "error": f"can't understand flow on {args.machine}, which may be another version: {e!r}"}
+    if args.json:
+        dump(r)
+    elif r["state"] == "ok":
+        print(f"{args.machine}: {r['applied']} applied, {r['refused']} refused")
+    else:
+        print(f"flow: {r.get('error') or {'home': f'{args.machine} keeps its own tasks (flow role)', 'busy': 'already exchanging'}[r['state']]}",
+              file=sys.stderr)
+    return 0 if r["state"] == "ok" else 1
+
+
+def cmd_import(args):
+    got = ask(args.machine, "own", {})
+    t = next((filled(t) for t in got["tasks"] if t.get("id") == args.id), None)
+    if not t:
+        raise FlowError(f"no task {args.id} is saved on {args.machine}")
+    name = known_as(args.machine, got["id"], set(got.get("spaces") or []))
+    spaces = [sp if sp.get("machine") else {**sp, "id": f"{name}/{sp['id']}", "machine": name, "on": got["id"]} for sp in t["spaces"]]
+    left = []
+
+    def fields(tasks):
+        done = next((o for o in tasks if (o.get("origin") or {}).get("from") == got["id"] and o["origin"]["id"] == args.id), None)
+        if done:
+            raise FlowError(f"already imported as task {done['id']}")
+        here = {sp["id"] for o in tasks for sp in o["spaces"]}
+        left.extend(sp for sp in spaces if sp["id"] in here)
+        return {**{k: t[k] for k in ("tickets", "prs", "short", "color", "archived") if k in t},
+                "docs": [{**d, "machine": name, "on": got["id"]} if d["ref"].startswith("/") and not d.get("machine") else d for d in t["docs"]],
+                "ignored": [f"docs:{name}:{x[5:]}" if x.startswith("docs:/") else x for x in t["ignored"]],
+                "spaces": [sp for sp in spaces if sp["id"] not in here],
+                "origin": {"machine": name, "from": got["id"], "id": args.id}}
+
+    tid = add_task(argparse.Namespace(title=t["title"], notes=t.get("notes"), stage=t["stage"]), fields)
+    for sp in left:
+        print(f"left {sp['name']} on the task it is attached to here", file=sys.stderr)
+    print(tid)
 
 
 def parser():
@@ -1220,16 +2150,17 @@ def parser():
     g = s.add_mutually_exclusive_group()
     g.add_argument("--all", action="store_true", help="include archived tasks")
     g.add_argument("--archived", action="store_true", help="only archived tasks")
+    s.add_argument("--own", action="store_true", help="tasks saved on this machine itself, when its tasks are kept elsewhere")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_tasks)
 
     s = sub.add_parser("show", help="show one task")
-    s.add_argument("id", type=int)
+    s.add_argument("id", type=task_ref)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_show)
 
     s = sub.add_parser("edit", help="change a task's title, notes, stage, short name or color")
-    s.add_argument("id", type=int)
+    s.add_argument("id", type=task_ref)
     s.add_argument("--title")
     s.add_argument("--notes")
     s.add_argument("--stage", choices=STAGES)
@@ -1239,13 +2170,13 @@ def parser():
 
     for name, value in (("archive", True), ("unarchive", False)):
         s = sub.add_parser(name, help=f"{name} a task")
-        s.add_argument("id", type=int)
-        s.set_defaults(func=lambda a, v=value: set_archived(a.id, v))
+        s.add_argument("id", type=task_ref)
+        s.set_defaults(func=lambda a, v=value: set_archived(a, v))
 
     for name, func, what in (("link", cmd_link, "link a PR, ticket or doc to a task"),
                              ("unlink", cmd_unlink, "unlink a PR, ticket or doc from a task")):
         s = sub.add_parser(name, help=what)
-        s.add_argument("--task", type=int)
+        s.add_argument("--task", type=task_ref)
         s.add_argument("--by", choices=SOURCES, default="command", help=argparse.SUPPRESS)
         s.add_argument("ref", help="GitHub PR or issue link, Jira key or link, URL, or file path")
         s.set_defaults(func=func)
@@ -1253,29 +2184,29 @@ def parser():
     for name, func, what in (("attach", cmd_attach, "attach a Herdr space to a task, moving it from any other task"),
                              ("detach", cmd_detach, "detach a Herdr space from a task")):
         s = sub.add_parser(name, help=what)
-        s.add_argument("--task", type=int)
+        s.add_argument("--task", type=task_ref)
         s.add_argument("--by", choices=SOURCES, default="command", help=argparse.SUPPRESS)
         s.add_argument("space", nargs="?", help="the space's id or name (default: this terminal's space)")
         s.set_defaults(func=func)
 
     s = sub.add_parser("checkout", help="make a checkout of a folder's repository for a task and open a space there")
-    s.add_argument("--task", type=int)
+    s.add_argument("--task", type=task_ref)
     s.add_argument("--by", choices=SOURCES, default="command", help=argparse.SUPPRESS)
     s.add_argument("folder", help="a folder in the checkout the task shares")
     s.set_defaults(func=cmd_checkout)
 
     s = sub.add_parser("comments", help="print a PR's review threads that wait on you, read live")
-    s.add_argument("--task", type=int)
+    s.add_argument("--task", type=task_ref)
     s.add_argument("--json", action="store_true")
     s.add_argument("pr", help="a PR link, or its number (#n or owner/repo#n) on the task")
     s.set_defaults(func=cmd_comments)
 
     s = sub.add_parser("refresh", help="fetch live ticket and PR status with twg and gh")
-    s.add_argument("--task", type=int)
+    s.add_argument("--task", type=task_ref)
     s.set_defaults(func=cmd_refresh)
 
     s = sub.add_parser("status", help="show what needs you, tasks that need you first")
-    s.add_argument("--task", type=int)
+    s.add_argument("--task", type=task_ref)
     g = s.add_mutually_exclusive_group()
     g.add_argument("--refresh", action="store_true", help="refresh tickets and PRs first")
     g.add_argument("--refresh-prs", action="store_true", help="refresh only PRs not yet merged or closed first")
@@ -1283,12 +2214,54 @@ def parser():
     s.add_argument("--json", action="store_true", help="each task in full, with its needs and stale flag")
     s.set_defaults(func=cmd_status)
 
+    s = sub.add_parser("role", help="show or set whether tasks are kept here (home) or on the computer connecting here (remote)")
+    s.add_argument("role", nargs="?", choices=["home", "remote"])
+    s.add_argument("--name", help="what other machines call this home (default: its host name)")
+    s.add_argument("--force", action="store_true", help="become home even with changes still queued for another")
+    s.add_argument("--if-unset", action="store_true", help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_role)
+
+    s = sub.add_parser("homes", help="on a remote machine: list the computers whose tasks it works on")
+    s.add_argument("action", nargs="?", choices=["forget"])
+    s.add_argument("name", nargs="?")
+    s.add_argument("--force", action="store_true", help="forget it even with events waiting for it")
+    s.set_defaults(func=cmd_homes)
+
+    s = sub.add_parser("events", help="on a remote machine: list changes that wait for home or were refused")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_events)
+
+    s = sub.add_parser("exchange", help="at home: apply the changes queued on a connected machine and send it a copy of the tasks")
+    s.add_argument("machine", nargs="?")
+    s.add_argument("--json", action="store_true")
+    for step in ("take", "give", "own"):
+        s.add_argument(f"--{step}", dest="step", action="store_const", const=step, help=argparse.SUPPRESS)
+    s.add_argument("--answer", help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_exchange, step=None)
+
+    s = sub.add_parser("import", help="at home: copy a task saved on a connected machine to a new task here")
+    s.add_argument("machine")
+    s.add_argument("id", type=int)
+    s.set_defaults(func=cmd_import)
+
+    for name in QUEUED:
+        sub.choices[name].add_argument("--wait", type=int, metavar="SECONDS",
+                                       help="on a remote machine, wait for home's answer: --wait or --wait=SECONDS")
     return p
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # A bare --wait takes no value, so what follows it isn't read as the seconds.
+    end = argv.index("--") if "--" in argv else len(argv)
+    argv[:end] = ["--wait=-1" if a == "--wait" else a for a in argv[:end]]
     args = parser().parse_args(argv)
+    if getattr(args, "wait", None) == -1:
+        args.wait = REFRESH_WAIT if args.cmd == "refresh" else WAIT
     try:
+        if is_remote():
+            return run_remote(args) or 0
+        own_ref(args)
         return args.func(args) or 0
     except FlowError as e:
         print(f"flow: {e}", file=sys.stderr)

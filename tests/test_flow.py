@@ -28,6 +28,8 @@ class Base(unittest.TestCase):
     def run_flow(self, *args, ok=True, env=None):
         r = subprocess.run([sys.executable, FLOW, *args], capture_output=True, text=True,
                            env=env or self.env, cwd=self.tmp.name)
+        if ok is None:
+            return r
         if ok:
             self.assertEqual(r.returncode, 0, r.stderr)
         else:
@@ -343,14 +345,15 @@ RUNNING = {"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""}
 FAKE_HERDR = """
 import json, os, sys
 fx = json.load(open(os.environ["FLOW_FAKE"]))
-if fx.get("herdr_down"):
+if fx.get("herdr_down") or os.environ.get("NO_WINDOW"):
     print("Herdr is not running", file=sys.stderr); sys.exit(1)
 if sys.argv[1:] == ["ls"]:
     print(json.dumps({"spaces": fx.get("spaces", [])})); sys.exit(0)
 if sys.argv[1:3] == ["do", "space.new"]:
     a = sys.argv[3:]
     arg = lambda k: a[a.index("--" + k) + 1]
-    fx.setdefault("spaces", []).append({"id": "spnew", "name": arg("name"), "folder": arg("folder"),
+    prefix = arg("machine") + "/" if arg("machine") else ""
+    fx.setdefault("spaces", []).append({"id": prefix + "spnew", "name": arg("name"), "folder": arg("folder"),
                                         "machine": arg("machine") or None, "active": True, "tabs": []})
     json.dump(fx, open(os.environ["FLOW_FAKE"], "w")); sys.exit(0)
 sys.exit(2)
@@ -358,8 +361,29 @@ sys.exit(2)
 
 
 FAKE_HC = """
-import json, os, sys
+import json, os, subprocess, sys
 fx = json.load(open(os.environ["FLOW_FAKE"]))
+if sys.argv[1:3] == ["machine", "ls"]:
+    print(json.dumps({"machines": [{"name": n} for n in fx.get("connected", ["box"])]})); sys.exit(0)
+if sys.argv[1:2] == ["exec"]:
+    # exec --on <machine> -i --timeout <n> <command>...: run it as that machine, which has its own store.
+    machine, cmd = sys.argv[3], sys.argv[7:]
+    cut = fx.get("cut", {}).get(cmd[-1])
+    if machine in fx.get("no_flow", []):
+        sys.exit(127)
+    if cut != "before":
+        env = {**os.environ, "FLOW_HOME": os.path.join(os.environ["FLOW_MACHINES"], fx.get("same", {}).get(machine, machine)), "NO_WINDOW": "1"}
+        env.pop("HC_TERMINAL_ID", None)
+        r = subprocess.run(cmd, stdin=sys.stdin, env=env, capture_output=True, text=True)
+    if cut:
+        print(json.dumps({"error": {"kind": "unavailable", "message": "connection lost"}})); sys.exit(4)
+    sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)
+if sys.argv[1:] == ["connect"]:
+    ask = json.loads(sys.stdin.readline())
+    if "layout" not in fx or (ask["method"], ask["params"]) != ("doc.get", {"name": "herdr-app"}):
+        sys.exit(1)
+    print(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {}}))
+    print(json.dumps({"jsonrpc": "2.0", "id": ask["id"], "result": {"version": 1, "value": fx["layout"]}})); sys.exit(0)
 if sys.argv[1:2] == ["get"] and sys.argv[2] in fx.get("terminals", {}):
     t = fx["terminals"][sys.argv[2]]
     t = t if isinstance(t, dict) else {"space": t}
@@ -395,7 +419,9 @@ def head(path):
     return subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
 
-class StatusTest(Base):
+class Fakes(Base):
+    """Fake gh, twg, herdr-app and hc, answering from a fixture."""
+
     def setUp(self):
         super().setUp()
         bin_dir = os.path.join(self.tmp.name, "fakebin")
@@ -419,6 +445,9 @@ class StatusTest(Base):
 
     def needs_of(self, tid):
         return next(t["needs"] for t in self.status()["tasks"] if t["id"] == tid)
+
+
+class StatusTest(Fakes):
 
     def test_refresh_fills_live_ticket_and_pr_status(self):
         tid = self.new()
@@ -1193,6 +1222,473 @@ class StatusTest(Base):
         out = self.run_flow("status").stdout
         self.assertLess(out.index("Urgent"), out.index("Calm"))
         self.assertIn("! acme/infra#42 is approved and ready to merge", out)
+
+
+
+def kept(sid, name, terminals=()):
+    """A space as herdr-core keeps it, its terminals in nested splits; name "" when nobody named it."""
+    blocks = [{"type": "block", "content": {"terminal": t}} for t in terminals]
+    root = {"type": "row", "children": [{"type": "block", "content": {"mod": "files"}}, {"type": "column", "children": blocks}]}
+    return {"id": sid, "name": name, "folder": "", "tabs": [{"id": "tb" + sid, "name": "", "root": root}]}
+
+
+class RemoteTest(Fakes):
+    """Home is the store in self.tmp; "box" is a connected machine with a store of its own and no window."""
+
+    def setUp(self):
+        super().setUp()
+        self.machines = os.path.join(self.tmp.name, "machines")
+        self.env["FLOW_MACHINES"] = self.machines
+        os.symlink(os.path.abspath(FLOW), os.path.join(self.tmp.name, "fakebin", "flow"))
+        self.fx = dict(tickets={}, prs={}, terminals={"t1": "sp1", "t2": "sp2"},
+                       layout={"spaces": [kept("sp1", "infra", ["t1"]), kept("sp2", "api", ["t2"])]})
+        self.fake(**self.fx)
+        self.run_flow("role", "home", "--name", "mac")
+        self.assertIn("0 applied", self.run_flow("exchange", "box").stdout)
+
+    def box(self, *args, ok=True, terminal=None, **env):
+        """Run flow on box, in a terminal there when one is given."""
+        env = {**self.env, "FLOW_HOME": os.path.join(self.machines, "box"), "NO_WINDOW": "1", **env}
+        if terminal:
+            env["HC_TERMINAL_ID"] = terminal
+        return self.run_flow(*args, ok=ok, env=env)
+
+    def exchange(self, machine="box", ok=True, env=None):
+        return json.loads(self.run_flow("exchange", machine, "--json", ok=ok, env=env).stdout)
+
+    def queued(self):
+        return [e for h in json.loads(self.box("events", "--json").stdout) for e in h["waiting"]]
+
+    def remote_id(self):
+        with open(os.path.join(self.machines, "box", "role.json")) as f:
+            return json.load(f)["id"]
+
+    def answered(self):
+        """Wait for the refreshes home does apart from the exchange."""
+        until = time.time() + 20
+        while self.queued() and time.time() < until:
+            time.sleep(0.1)
+        self.assertEqual(self.queued(), [])
+
+    def attached(self, title="Rotate keys"):
+        """A task at home with box's space sp1."""
+        tid = self.new(title)
+        self.exchange()
+        self.box("attach", "--task", str(tid), terminal="t1")
+        self.exchange()
+        return tid
+
+    def test_a_link_from_a_remote_space_reaches_the_task_at_home(self):
+        tid = self.new()
+        self.exchange()
+        self.assertIn("queued for mac: attach infra", self.box("attach", "--task", str(tid), terminal="t1").stdout)
+        # Before home answers, the waiting attach already says which task the space is on.
+        self.assertIn(f"queued for mac: link {PR1} (task {tid})", self.box("link", PR1, terminal="t1").stdout)
+        self.assertIn(PR1, self.box("show", str(tid)).stdout)
+        self.assertEqual(self.task(tid)["prs"], [])
+        r = self.exchange()
+        self.assertEqual((r["state"], r["applied"], r["refused"]), ("ok", 2, 0))
+        t = self.task(tid)
+        self.assertEqual([(s["id"], s["name"], s["machine"]) for s in t["spaces"]], [("box/sp1", "infra", "box")])
+        self.assertEqual((t["prs"][0]["url"], t["prs"][0]["added"]["by"], t["prs"][0]["added"]["terminal"]), (PR1, "command", "box/t1"))
+        self.assertEqual(self.queued(), [])
+        shown = json.loads(self.box("show", str(tid), "--json").stdout)
+        self.assertEqual([(s["id"], s["machine"]) for s in shown["spaces"]], [("sp1", None)])
+        self.assertEqual((shown["copy"]["home"], shown["prs"][0]["number"], shown["waiting"]), ("mac", 42, []))
+        self.assertFalse(os.path.exists(os.path.join(self.machines, "box", "tasks", "1.json")))
+        # The space's task is still found once the attach is no longer waiting.
+        self.box("detach", terminal="t1")
+        self.assertIn("space is on no task", self.box("link", PR2, terminal="t1", ok=False).stderr)
+        self.exchange()
+        self.assertEqual(self.task(tid)["spaces"], [])
+
+    def test_a_connection_lost_midway_applies_each_event_once(self):
+        tid = self.attached()
+        self.box("edit", str(tid), "--notes", "first")
+        self.box("link", "--task", str(tid), PR1)
+        self.box("new", "Made there", "--wait=0", ok=False)
+        for cut in ({"--take": "before"}, {"--take": "after"}, {"--give": "before"}):
+            self.fake(**self.fx, cut=cut)
+            self.assertIn("connection lost", self.exchange(ok=False)["error"])
+            self.assertEqual(len(self.queued()), 3)
+        # Applied once; a change made at home since isn't undone by the same events coming again.
+        self.run_flow("edit", str(tid), "--notes", "later")
+        self.run_flow("unlink", "--task", str(tid), PR1)
+        self.fake(**self.fx)
+        self.assertEqual(self.exchange()["applied"], 3)
+        t = self.task(tid)
+        self.assertEqual((t["notes"], t["prs"]), ("later", []))
+        self.assertEqual([x["title"] for x in json.loads(self.run_flow("tasks", "--json").stdout)], ["Rotate keys", "Made there"])
+        self.assertEqual(self.queued(), [])
+        self.assertIn(f"new Made there: {tid + 1}", self.box("events").stdout)
+        # Results given but the answer lost: nothing is left to send, and home forgets the ids next time.
+        self.box("link", "--task", str(tid), PR2)
+        self.fake(**self.fx, cut={"--give": "after"})
+        self.exchange(ok=False)
+        self.assertEqual(self.queued(), [])
+        self.fake(**self.fx)
+        self.assertEqual(self.exchange()["applied"], 0)
+        self.assertEqual((len(self.task(tid)["prs"]), self.task(tid)["events"]), (1, []))
+
+    def test_a_refused_event_says_why_and_the_rest_apply(self):
+        a, b = self.attached("A"), self.new("B")
+        self.exchange()
+        self.box("link", "--task", str(b), PR1, terminal="t1")
+        self.box("link", "--task", "99", PR1, terminal="t2")
+        self.box("link", "--task", str(a), PR2, terminal="t1")
+        self.run_flow("archive", str(b))
+        r = self.exchange()
+        self.assertEqual((r["applied"], r["refused"]), (1, 2))
+        self.assertEqual(len(self.task(a)["prs"]), 1)
+        self.assertEqual(self.task(b)["prs"], [])
+        events = self.box("events").stdout
+        self.assertIn(f"link {PR1} (task {b}): task {b} is archived", events)
+        self.assertIn("no task 99", events)
+        # Told once, in the terminal that queued it.
+        first = self.box("tasks", terminal="t1").stderr
+        self.assertIn(f"task {b} is archived", first)
+        self.assertNotIn("no task 99", first)
+        self.assertEqual(self.box("tasks", terminal="t1").stderr, "")
+        # A bad link is refused there and then.
+        self.assertIn("is not a GitHub PR", self.box("link", "--task", str(a), "nonsense", ok=False).stderr)
+        self.assertEqual(self.queued(), [])
+
+    def test_new_asks_home_and_prints_the_id(self):
+        r = self.box("new", "From box", "--wait=0", ok=False)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("no answer from mac yet; still queued", r.stderr)
+        waiting = subprocess.Popen([sys.executable, FLOW, "new", "Waited for", "--stage", "build"], text=True,
+                                   stdout=subprocess.PIPE, env={**self.env, "FLOW_HOME": os.path.join(self.machines, "box"), "NO_WINDOW": "1"})
+        while len(self.queued()) < 2:
+            time.sleep(0.1)
+        self.exchange()
+        self.assertEqual(waiting.communicate(timeout=20)[0], "2\n")
+        self.assertEqual((self.task(1)["title"], self.task(2)["stage"]), ("From box", "build"))
+        self.assertEqual(json.loads(self.box("tasks", "--own", "--json").stdout), [])
+
+    def test_the_copy_holds_detail_only_for_tasks_with_a_space_there(self):
+        tid = self.attached("Mine")
+        other = self.new("Other", "--notes", "secret plan")
+        gone = self.new("Gone")
+        self.run_flow("link", "--task", str(other), PR1)
+        self.run_flow("archive", str(gone))
+        self.fake(**{**self.fx, "spaces": [space("sp7", "docs")]})
+        self.run_flow("attach", "--task", str(other), "sp7")
+        self.exchange()
+        store = os.path.join(self.machines, "box", "homes")
+        path = os.path.join(store, os.listdir(store)[0], "copy.json")
+        with open(path) as f:
+            text = f.read()
+        self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+        self.assertNotIn("secret plan", text)
+        self.assertNotIn(PR1, text)
+        self.assertNotIn("Gone", text)
+        self.assertIn("docs on mac", self.box("show", str(other)).stdout)
+        self.assertEqual([t["id"] for t in json.loads(self.box("tasks", "--json").stdout)], [other, tid])
+        self.assertIn("mac, as of ", self.box("status").stdout)
+        self.assertIn("no open task 9 in mac's copy", self.box("show", "9", ok=False).stderr)
+
+    def test_files_belong_to_the_machine_they_are_on(self):
+        tid = self.attached()
+        doc = os.path.join(self.tmp.name, "SPEC.md")
+        open(doc, "w").close()
+        doc = os.path.realpath(doc)
+        self.run_flow("link", "--task", str(tid), doc)
+        self.box("link", "SPEC.md", terminal="t1")
+        self.exchange()
+        self.assertEqual([(d["ref"], d.get("machine")) for d in self.task(tid)["docs"]], [(doc, None), (doc, "box")])
+        shown = self.box("show", str(tid)).stdout
+        self.assertIn(f"  mac:{doc}  [", shown)
+        self.assertIn(f"  {doc}  [", shown)
+        os.remove(doc)
+        self.box("unlink", "SPEC.md", terminal="t1")
+        self.exchange()
+        self.assertEqual([d.get("machine") for d in self.task(tid)["docs"]], [None])
+        self.box("link", "https://example.com/x", terminal="t1")
+        self.exchange()
+        self.run_flow("unlink", "--task", str(tid), "https://example.com/x")
+
+    def test_two_homes_keep_their_own_queues(self):
+        tid = self.attached()
+        env = {**self.env, "FLOW_HOME": os.path.join(self.tmp.name, "second")}
+        self.run_flow("role", "home", "--name", "work", env=env)
+        self.run_flow("new", "Theirs", env=env)
+        self.exchange(env=env)
+        self.assertIn("mac/1 or work/1", self.box("link", "--task", "1", PR1, ok=False).stderr)
+        self.box("link", "--task", "work/1", PR1)
+        self.box("link", PR2, terminal="t1")
+        self.assertEqual(self.exchange()["applied"], 1)
+        self.assertEqual([p["number"] for p in self.task(tid)["prs"]], [7])
+        self.assertIn("1 waiting", self.box("homes").stdout)
+        self.assertIn("still wait for work", self.box("homes", "forget", "work", ok=False).stderr)
+        self.assertEqual(self.exchange(env=env)["applied"], 1)
+        self.assertEqual(json.loads(self.run_flow("show", "1", "--json", env=env).stdout)["prs"][0]["number"], 42)
+        self.box("homes", "forget", "work")
+        self.box("link", "--task", "1", PR1)
+        self.assertEqual(self.exchange()["applied"], 1)
+
+    def test_roles(self):
+        self.assertEqual((self.run_flow("role").stdout, self.box("role").stdout), ("home\n", "remote\n"))
+        self.assertIn("tasks are kept on this computer", self.run_flow("show", "box/1", ok=False).stderr)
+        self.run_flow("new", "A")
+        self.assertIn("A", self.run_flow("show", "mac/1").stdout)
+        fresh = {**self.env, "FLOW_HOME": os.path.join(self.tmp.name, "fresh")}
+        self.assertEqual(self.run_flow("role", env=fresh).stdout, "home\n")
+        self.run_flow("role", "remote", env=fresh)
+        self.run_flow("role", "home", "--if-unset", env=fresh)
+        self.assertEqual(self.run_flow("role", env=fresh).stdout, "remote\n")
+        self.assertIn("hasn't connected yet", self.run_flow("tasks", env=fresh, ok=False).stderr)
+        self.assertIn("on the computer that keeps the tasks", self.box("exchange", "mac", ok=False).stderr)
+        # A machine that is itself a home, and one without flow.
+        self.box("role", "home")
+        self.assertEqual(self.exchange(ok=False)["state"], "home")
+        self.fake(**self.fx, no_flow=["bare"])
+        self.assertEqual(self.exchange("bare", ok=False)["state"], "no-flow")
+
+    def test_tasks_already_there_are_imported_by_hand_and_kept(self):
+        self.box("role", "home")
+        self.box("new", "Review decisions", "--notes", "1 to 30")
+        doc = os.path.join(self.tmp.name, "SPEC.md")
+        open(doc, "w").close()
+        self.box("link", "--task", "1", doc)
+        path = os.path.join(self.machines, "box", "tasks", "1.json")
+        with open(path) as f:
+            t = json.load(f)
+        t["spaces"] = [{"id": "sp1", "name": "infra", "machine": None, "added": t["docs"][0]["added"]}]
+        with open(path, "w") as f:
+            json.dump(t, f)
+        with open(path) as f:
+            before = f.read()
+        self.box("role", "remote")
+        self.new("Already here")
+        self.assertEqual(self.exchange()["own"], [1])
+        self.assertIn("Review decisions", self.box("tasks", "--own").stdout)
+        self.assertNotIn("Review decisions", self.box("tasks").stdout)
+        # Under a second name, and twice at once.
+        self.fake(**self.fx, connected=["box", "vpn"], same={"vpn": "box"})
+        both = [subprocess.Popen([sys.executable, FLOW, "import", "vpn", "1"], env=self.env, text=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE) for _ in range(2)]
+        self.assertEqual(sorted(p.communicate(timeout=30)[0] for p in both), ["", "2\n"])
+        t = self.task(2)
+        self.assertEqual((t["title"], t["notes"], t["docs"][0]["machine"], t["spaces"][0]["id"]),
+                         ("Review decisions", "1 to 30", "box", "box/sp1"))
+        self.assertIn("already imported as task 2", self.run_flow("import", "box", "1", ok=False).stderr)
+        self.assertEqual(self.exchange()["own"], [])
+        with open(path) as f:
+            self.assertEqual(f.read(), before)
+
+    def test_checkout_there_opens_its_space_from_home(self):
+        origin = repo(os.path.join(self.tmp.name, "origin"), "main")
+        path = os.path.join(self.tmp.name, "infra")
+        subprocess.run(["git", "clone", "-q", origin, path], check=True, capture_output=True)
+        tid = self.attached()
+        dest = os.path.realpath(path) + f"-task-{tid}"
+        self.assertIn("queued for mac: open", self.box("checkout", path, terminal="t1").stdout)
+        self.assertEqual(head(dest), head(origin))
+        self.exchange()
+        self.assertEqual([s["id"] for s in self.task(tid)["spaces"]], ["box/sp1", "box/spnew"])
+
+    def test_refresh_is_done_at_home(self):
+        tid = self.attached()
+        self.box("link", PR1, terminal="t1")
+        self.fake(**{**self.fx, "prs": {PR1: pull(42, review="APPROVED")}})
+        self.box("refresh", "--task", str(tid), "--wait=0", ok=False)
+        self.exchange()
+        self.answered()
+        self.assertIn("acme/infra#42 is approved and ready to merge", self.box("status").stdout)
+        self.assertIn("acme/infra#42", self.box("show", str(tid)).stdout)
+
+    def test_unlink_there_tells_files_of_the_same_path_apart(self):
+        tid = self.attached()
+        doc = os.path.join(os.path.realpath(self.tmp.name), "SPEC.md")
+        open(doc, "w").close()
+        self.run_flow("link", "--task", str(tid), doc)
+        self.box("link", doc, terminal="t1")
+        self.box("unlink", doc, terminal="t1")
+        self.exchange()
+        self.assertEqual([d.get("machine") for d in self.task(tid)["docs"]], [None])
+        self.box("unlink", f"mac:{doc}", terminal="t1")
+        self.assertEqual(self.exchange()["applied"], 1)
+        self.assertEqual(self.task(tid)["docs"], [])
+
+    def test_an_event_that_changed_nothing_doesnt_undo_a_later_change(self):
+        tid, other = self.attached(), self.new("Other")
+        self.run_flow("link", "--task", str(tid), PR1)
+        self.box("link", PR1, terminal="t1")
+        self.box("attach", "--task", str(tid), terminal="t1")
+        self.fake(**self.fx, spaces=[space("box/sp1", "infra", machine="box")], cut={"--give": "before"})
+        self.exchange(ok=False)
+        self.run_flow("unlink", "--task", str(tid), PR1)
+        self.run_flow("attach", "--task", str(other), "box/sp1")
+        self.fake(**self.fx)
+        self.exchange()
+        self.assertEqual((self.task(tid)["prs"], self.task(tid)["spaces"], len(self.task(other)["spaces"])), ([], [], 1))
+
+    def test_links_are_unlinked_from_there(self):
+        tid = self.attached()
+        for ref in (PR1, ISSUE_URL, "PROJ-1", "https://acme.atlassian.net/browse/OPS-3", "https://example.com/x"):
+            self.run_flow("link", "--task", str(tid), ref)
+            self.box("unlink", ref, terminal="t1")
+        self.assertEqual(self.exchange()["applied"], 5)
+        t = self.task(tid)
+        self.assertEqual((t["prs"], t["tickets"], t["docs"]), ([], [], []))
+
+    def test_a_refusal_stands_when_the_event_comes_again(self):
+        tid = self.attached()
+        self.box("unlink", "PROJ-7", terminal="t1")
+        self.fake(**self.fx, cut={"--give": "before"})
+        self.exchange(ok=False)
+        self.run_flow("link", "--task", str(tid), "PROJ-7")
+        self.fake(**self.fx)
+        self.assertEqual(self.exchange()["refused"], 1)
+        self.assertEqual([k["key"] for k in self.task(tid)["tickets"]], ["PROJ-7"])
+        self.exchange()
+        with open(os.path.join(self.tmp.name, "refused.json")) as f:
+            self.assertEqual(list(json.load(f).values()), [{}])
+
+    def test_a_panel_there_reads_the_copy_and_shows_refusals(self):
+        tid = self.new()
+        self.exchange()
+        self.box("link", "--task", str(tid), "--by", "panel", PR1)
+        self.run_flow("archive", str(tid))
+        self.exchange()
+        for flag in ("--refresh", "--refresh-prs"):
+            shown = json.loads(self.box("status", "--json", "--all", flag).stdout)
+            self.assertEqual(len(shown["errors"]), 1)
+            self.assertIn("is archived", shown["errors"][0])
+        self.assertEqual(self.queued(), [])
+        # It wasn't used up by the panel's look.
+        self.assertIn("is archived", self.box("tasks").stderr)
+        self.box("refresh", "--wait=0", ok=False)
+        self.box("refresh", "--wait=0", ok=False)
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_a_bare_wait_takes_no_value(self):
+        tid = self.attached()
+        env = {**self.env, "FLOW_HOME": os.path.join(self.machines, "box"), "NO_WINDOW": "1"}
+        link = subprocess.Popen([sys.executable, FLOW, "link", "--task", str(tid), "--wait", PR1], text=True, stdout=subprocess.PIPE, env=env)
+        while not self.queued():
+            time.sleep(0.1)
+        self.exchange()
+        self.assertIn(f"linked to task {tid}", link.communicate(timeout=20)[0])
+        self.run_flow("edit", "--wait", str(tid), "--notes", "n")
+
+    def test_status_there_has_the_fields_the_panel_reads(self):
+        self.new("Partial")
+        self.exchange()
+        there, here = (json.loads(r.stdout) for r in (self.box("status", "--json", "--all"), self.run_flow("status", "--json", "--all")))
+        self.assertEqual(set(here) - set(there), set())
+        self.assertEqual({"needs", "prs", "tickets", "docs", "spaces", "color", "notes"} - set(there["tasks"][0]), set())
+
+    def test_a_renamed_machine_keeps_its_spaces_and_files(self):
+        tid = self.attached()
+        doc = os.path.join(self.tmp.name, "SPEC.md")
+        open(doc, "w").close()
+        self.box("link", doc, terminal="t1")
+        self.exchange()
+        # Connected under a second name as well: still the one machine.
+        self.fake(**self.fx, connected=["box", "vpn"], same={"vpn": "box"})
+        self.box("link", PR1, terminal="t1")
+        self.assertEqual(self.exchange("vpn")["applied"], 1)
+        self.assertEqual(self.task(tid)["spaces"][0]["id"], "box/sp1")
+        # A space attached at home under the second name is known there too.
+        self.fake(**self.fx, connected=["box", "vpn"], same={"vpn": "box"}, spaces=[space("vpn/sp2", "api", machine="vpn")])
+        self.run_flow("attach", "--task", str(tid), "vpn/sp2")
+        self.exchange("vpn")
+        self.box("link", PR2, terminal="t2")
+        self.assertEqual(self.exchange()["applied"], 1)
+        # Another machine takes over the first name; its spaces are its own.
+        other = {**self.fx, "layout": {"spaces": [kept("sp8", "web")]}}
+        self.fake(**other, connected=["box", "vpn"], same={"vpn": "box", "box": "new"})
+        self.exchange("box")
+        self.assertEqual({s["on"] for s in self.task(tid)["spaces"]}, {self.remote_id()})
+        self.fake(**self.fx, connected=["box", "vpn"], same={"vpn": "box", "box": "new"})
+        self.exchange("vpn")
+        self.assertEqual([s["id"] for s in self.task(tid)["spaces"]], ["vpn/sp1", "vpn/sp2"])
+        # Renamed: attached again under the new name on another task before the next exchange.
+        second = self.new("Second")
+        self.fake(**self.fx, connected=["vps"], same={"vps": "box"}, spaces=[space("vps/sp2", "api", machine="vps")])
+        time.sleep(1.1)
+        self.run_flow("attach", "--task", str(second), "vps/sp2")
+        self.exchange("vps")
+        self.assertEqual([s["id"] for s in self.task(second)["spaces"]], ["vps/sp2"])
+        t = self.task(tid)
+        self.assertEqual([(s["id"], s["machine"]) for s in t["spaces"]], [("vps/sp1", "vps")])
+        self.assertEqual(t["docs"][0]["machine"], "vps")
+        # Its flow folder is lost, and with it its id; its spaces still tell which machine it is.
+        old = self.remote_id()
+        shutil.rmtree(os.path.join(self.machines, "box"))
+        self.exchange("vps")
+        t = self.task(tid)
+        self.assertNotEqual(self.remote_id(), old)
+        self.assertEqual({x["on"] for x in t["spaces"] + t["docs"]}, {self.remote_id()})
+        self.box("link", "PROJ-3", terminal="t1")
+        self.assertEqual(self.exchange("vps")["applied"], 1)
+        self.box("unlink", doc, terminal="t1")
+        self.box("detach", terminal="t1")
+        self.assertEqual(self.exchange("vps")["applied"], 2)
+
+    def test_checkouts_there_are_only_for_known_tasks_and_named_by_home(self):
+        origin = repo(os.path.join(self.tmp.name, "origin"), "main")
+        path = os.path.join(self.tmp.name, "infra")
+        subprocess.run(["git", "clone", "-q", origin, path], check=True, capture_output=True)
+        self.attached()
+        self.assertIn("no open task 99", self.box("checkout", "--task", "99", path, ok=False).stderr)
+        self.assertFalse(os.path.exists(path + "-task-99"))
+        env = {**self.env, "FLOW_HOME": os.path.join(self.tmp.name, "second")}
+        self.run_flow("role", "home", "--name", "work", env=env)
+        self.run_flow("new", "Theirs", env=env)
+        self.exchange(env=env)
+        for name in ("mac", "work"):
+            self.box("checkout", "--task", f"{name}/1", path)
+            self.assertTrue(os.path.isdir(f"{path}-task-{name}-1"))
+            self.assertIn("already exists", self.box("checkout", "--task", f"{name}/1", f"{path}-task-mac-1", ok=False).stderr
+                          if name == "work" else "already exists")
+        ids = [t["id"] for t in json.loads(self.box("status", "--json", "--all").stdout)["tasks"]]
+        self.assertEqual(ids, ["mac/1", "work/1"])
+        self.box("edit", ids[1], "--notes", "n")
+        # The checkout's request for a space, and the edit.
+        self.assertEqual(self.exchange(env=env)["applied"], 2)
+        # Only a task's own ending is dropped from a folder's name.
+        runner = os.path.join(self.tmp.name, "my-task-runner-2")
+        subprocess.run(["git", "clone", "-q", origin, runner], check=True, capture_output=True)
+        self.assertIn(f"{runner}-task-1", self.run_flow("checkout", "--task", "1", runner, ok=None).stdout)
+
+    def test_refreshing_an_archived_task_is_refused(self):
+        a, b = self.new("A"), self.new("B")
+        self.exchange()
+        self.box("refresh", "--task", str(a), "--wait=0", ok=False)
+        self.box("refresh", "--task", str(b), "--wait=0", ok=False)
+        self.run_flow("archive", str(a))
+        self.exchange()
+        self.answered()
+        self.assertIn(f"task {a} is archived", self.box("events").stdout)
+        self.assertEqual([len(h["applied"]) for h in json.loads(self.box("events", "--json").stdout)], [1])
+
+    def test_becoming_home_says_what_is_still_queued(self):
+        tid = self.attached()
+        self.box("link", "--task", str(tid), PR1)
+        self.assertIn("1 queued change waits", self.box("role", "home", ok=False).stderr)
+        self.box("role", "home", "--force")
+        self.assertIn(PR1, self.box("events").stdout)
+
+    def test_a_malformed_event_is_refused(self):
+        tid = self.attached()
+        self.box("link", "--task", str(tid), PR1)
+        store = os.path.join(self.machines, "box", "homes")
+        folder = os.path.join(store, os.listdir(store)[0], "queue")
+        path = os.path.join(folder, os.listdir(folder)[0])
+        with open(path) as f:
+            e = json.load(f)
+        bad = [{"cmd": "delete"}, {"args": {"ref": "/etc/passwd"}}, {"args": None}, {"task": "1"}, {"cmd": "edit", "args": {"stage": "x"}},
+               {"cmd": "open", "args": {"folder": "relative"}}, {"cmd": "new", "args": {"title": ["x"]}}]
+        for i, change in enumerate(bad):
+            with open(os.path.join(folder, f"{i + 5:09d}-{i:032x}.json"), "w") as f:
+                json.dump({**e, "id": f"{i:032x}", **change}, f)
+        r = self.exchange()
+        self.assertEqual((r["applied"], r["refused"]), (1, len(bad)))
+        self.assertEqual(self.task(tid)["docs"], [])
+        self.assertEqual(self.queued(), [])
 
 
 if __name__ == "__main__":

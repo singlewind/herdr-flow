@@ -39,6 +39,16 @@ Link only what belongs to the task you were given. Linking the same item twice d
 
 If the person gave you a task id, pass it with `--task <id>`. Otherwise run `flow link <ref>` without `--task`: when your Herdr space is attached to a task, Flow links to that task and prints its id. If it says it needs `--task` (your space is on no open task, or you aren't in a Herdr terminal), it links nothing and lists open tasks; when exactly one clearly matches your work, use it with `--task` and say so in your reply, otherwise ask the person which task. Never create a task, or attach a space, to have something to link to unless they ask.
 
+## On a connected machine
+
+The person's tasks may live on another computer (`flow role` prints `remote`). There `flow` queues each change for it and prints "queued for ...", so report a link as queued, not as linked. What `flow show`, `tasks` and `status` print is a copy, with its age.
+
+- A queued change waits when that computer is off; don't queue it again. `flow events` lists what is waiting and what was refused. When `flow` prints that a change was refused, read why and fix it or tell the person.
+- Add `--wait` when you need the outcome before going on, for example `flow link --wait <ref>`.
+- `flow new`, when the person asked for a task, waits up to 30 seconds and prints the id. Without one, `flow events` shows it later; don't run `flow new` again.
+- If it asks which computer's task you mean, write the task as `<computer>/<id>`; ask the person when you can't tell.
+- Only tasks with a space on this machine are shown in full.
+
 ## Commands
 
 ```sh

@@ -37,7 +37,7 @@ A task's header in Spaces shows the most urgent state of its spaces: blocked, th
 - **Needs you:** unanswered review comments on the person's PR; their approved PR ready to merge; a PR asking for their review; a merged PR whose ticket is still open; every PR merged while the stage is before Deploy; a checkout shared with another task.
 - **Fix,** on a review-comments line, opens a tab named `review owner/repo#n` running Claude Code with `/flow-review <PR link>` in a space of the task that has the repository checked out. Pressing it again shows that tab. With no such space it says so.
 - **New checkout,** on a shared-checkout line, makes a checkout for the task beside the shared one and opens a space there.
-- **Refreshing:** everything on start, when the panel opens, when the window regains focus (at most once a minute) and every 5 minutes; open PRs every minute while the window is visible. Changes made with the `flow` command show at once.
+- **Refreshing:** everything on start, when the panel opens, when the window regains focus (at most once a minute) and every 5 minutes; open PRs every minute while the window is visible. Changes made with the `flow` command show at once, or within about 15 seconds from a connected machine.
 - A space closed on this computer leaves its task by itself. One on another machine shows as "closed", since it may only be disconnected.
 
 ## Built from
@@ -49,7 +49,7 @@ A task's header in Spaces shows the most urgent state of its spaces: blocked, th
 - **Shipped mods used as they are:** `sheet-pane`, `files`, `changes`, `agents` (its sort menu), `new-menu`, and icons from `workspace-chrome`, `pane` and `tabs`.
 - **Shared state:** `flow.tasks` (the data; the sidebar only reads it), `flow.open` (asks the panel for a task), `flow.spaceRequests` (new spaces waiting to be attached).
 - **From `herdr`:** `spaces`, `agents`, `panes`, `machines`, `layout`, `theme`, `settings`, `window`, `shared` / `setShared`, `exec`, `hc`, `watchFolder`, `nextCommand`, `openOverlay`, `setAgentOrder`. Commands: `layout.select`, `layout.show`, `layout.hide`, `space.new`, `space.select`, `tab.new`, `tab.select`, `tab.rename`, `agent.focus`, `flow-tasks.open-<id>`.
-- **`bin/flow`**, a Python 3.9+ command using only the standard library. It owns all task state, one JSON file per task in `~/.config/herdr-flow/tasks`, and is the only writer. The panel reads `flow status --json --all` and changes tasks by running `flow`.
+- **`bin/flow`**, a Python 3.9+ command using only the standard library. It owns all task state, one JSON file per task in `~/.config/herdr-flow/tasks`, and is the only writer. The panel reads `flow status --json --all` and changes tasks by running `flow`. On a connected machine `flow` queues changes and reads a copy; the button runs `flow exchange <machine>` to collect and send them.
 - **Programs run:** `flow`, `git`, `jj`, `hc`, `open`, `mkdir`, and `claude` for Fix. `flow` runs `gh` (GitHub), `twg` (Jira), `hc`, `herdr-app`, `git` and `jj`. Only `gh` and `twg` reach the network for status.
 - **Skills for Claude Code:** `flow` (review before pushing, link work to its task), `flow-review` (what Fix starts) and `auto-dev` (started by hand: works through a task's tickets as stacked draft PRs).
 
@@ -63,8 +63,8 @@ A task's header in Spaces shows the most urgent state of its spaces: blocked, th
 - `jj` leaves git's HEAD detached, so ask `jj` for the bookmark, always with `--ignore-working-copy`, or the sidebar would snapshot someone's files.
 - Only one copy should refresh, which is why the button does it and the panel reads.
 - A space belongs to at most one task. Grouping is off while the sidebar is folded to its rail.
-- Fix runs only in spaces on this computer. GitHub means github.com; GitHub Enterprise, GitLab and Bitbucket are not read.
-- Docs and links open with macOS's `open`.
+- Fix looks at spaces on this computer first, then at those on connected machines that have `flow`. GitHub means github.com; GitHub Enterprise, GitLab and Bitbucket are not read.
+- Docs and links open with macOS's `open`. A file linked on another machine shows as `box:/path` and is not opened.
 - Flow never merges, deploys, changes a Jira ticket or answers Claude Code's permission prompts. Keep it that way.
 
 ## Done when
