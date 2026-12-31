@@ -1691,5 +1691,98 @@ class RemoteTest(Fakes):
         self.assertEqual(self.queued(), [])
 
 
+class InstallTest(unittest.TestCase):
+    REPO = os.path.dirname(os.path.dirname(os.path.abspath(FLOW)))
+    AGENT = [".claude/skills/auto-dev", ".claude/skills/flow", ".claude/skills/flow-review", ".local/bin/flow"]
+    HERDR = [".config/herdr-app/layouts/flow.json", *(f".config/herdr-app/mods/flow-{m}" for m in ("side", "tabs", "tasks"))]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        tools = os.path.join(self.tmp.name, "tools")
+        os.mkdir(tools)
+        for name in ("twg", "gh"):
+            with open(os.path.join(tools, name), "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(f.name, 0o755)
+        self.home = os.path.join(self.tmp.name, "home")
+        os.mkdir(self.home)
+        self.env = {"HOME": self.home, "PATH": f"{tools}:/usr/bin:/bin"}
+
+    def install(self, *args, code=0):
+        r = subprocess.run(["sh", os.path.join(self.REPO, "install.sh"), *args], env=self.env, text=True, capture_output=True)
+        self.assertEqual(r.returncode, code, r.stderr)
+        return r
+
+    def installed(self):
+        """What is installed: path to whether it is a link to this repository."""
+        return {p: os.path.realpath(os.path.join(self.home, p)).startswith(self.REPO + os.sep)
+                for p in sorted(self.AGENT + self.HERDR) if os.path.lexists(os.path.join(self.home, p))}
+
+    def test_agent_needs_no_herdr_app(self):
+        self.assertIn("--agent", self.install(code=1).stderr)
+        self.assertEqual(os.listdir(self.home), [])
+        for _ in range(2):
+            self.install("--agent")
+            self.assertEqual(self.installed(), dict.fromkeys(self.AGENT, True))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".config/herdr-app")))
+        r = subprocess.run([os.path.join(self.home, ".local/bin/flow"), "tasks"], text=True, capture_output=True,
+                           env={**self.env, "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertIn("No tasks", r.stdout)
+        self.install("--remove")
+        self.assertEqual(self.installed(), {})
+
+    def test_agent_says_what_is_left_to_do(self):
+        flow = lambda *a: subprocess.run([sys.executable, FLOW, *a], env=self.env, check=True, text=True, capture_output=True, input="{}").stdout
+        start = time.time()
+        self.assertIn("only once", self.install("--agent").stdout)
+        self.assertLess(time.time() - start, 8, "something kept the output open")
+        flow("exchange", "--own")  # saves an id and no role
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".config/herdr-flow/role.json")))
+        self.assertIn("only once", self.install("--agent").stdout)
+        flow("role", "home", "--if-unset")
+        self.assertIn("run: flow role remote", self.install("--agent").stdout)
+        flow("role", "remote")
+        out = self.install("--agent").stdout
+        self.assertNotIn("flow role", out)
+        self.assertIn("Installed", out)
+
+    def test_agent_leaves_a_full_install_whole(self):
+        os.makedirs(os.path.join(self.home, ".config/herdr-app/mods"))
+        self.install("--copy")
+        self.assertEqual(self.installed(), dict.fromkeys(sorted(self.AGENT + self.HERDR), False))
+        self.install("--agent")
+        self.assertEqual(self.installed(), {p: p in self.AGENT for p in sorted(self.AGENT + self.HERDR)})
+        # The copies are still known as its own.
+        self.install()
+        self.assertEqual(self.installed(), dict.fromkeys(sorted(self.AGENT + self.HERDR), True))
+        self.install("--copy")
+        self.install("--agent")
+        self.assertNotIn("Left", self.install("--remove").stdout)
+        self.assertEqual(self.installed(), {})
+
+    def test_remove_finds_copies_in_another_app_folder(self):
+        elsewhere = os.path.join(self.home, "other-app")
+        os.makedirs(os.path.join(elsewhere, "mods"))
+        self.env["HERDR_APP_HOME"] = elsewhere
+        self.install("--copy")
+        del self.env["HERDR_APP_HOME"]
+        self.assertIn(elsewhere, self.install("--remove", code=1).stderr)
+        self.assertEqual(self.installed(), dict.fromkeys(self.AGENT, False))
+        shutil.rmtree(elsewhere)
+        self.assertIn("no Herdr app folder", self.install("--remove").stdout)
+        self.assertEqual(self.installed(), {})
+
+    def test_agent_never_replaces_what_is_not_its_own(self):
+        os.makedirs(os.path.join(self.home, ".local/bin"))
+        with open(os.path.join(self.home, ".local/bin/flow"), "w") as f:
+            f.write("mine")
+        self.assertIn("already exists", self.install("--agent", code=1).stderr)
+        self.assertEqual(self.installed(), {".local/bin/flow": False})
+        self.assertIn("Left", self.install("--remove").stdout)
+        with open(f.name) as f:
+            self.assertEqual(f.read(), "mine")
+
+
 if __name__ == "__main__":
     unittest.main()

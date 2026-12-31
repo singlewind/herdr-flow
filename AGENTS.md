@@ -1,6 +1,6 @@
 # Working on herdr-flow
 
-- After any edit run `./install.sh`. Herdr does not notice changes behind a link until the link is renewed.
+- After any edit run `./install.sh`. Herdr does not notice changes behind a link until the link is renewed. On a machine without the Herdr app, `./install.sh --agent` links only the command and skills.
 - Then check: `python3 tests/test_flow.py`, `herdr-app check mods/<name>` for each changed mod, and `errors` in `herdr-app status`. `herdr-app shot file.png` captures the window.
 - Herdr's authoring guide and API types are in `~/.config/herdr-app/` (`AGENTS.md`, `herdr.d.ts`, `gpui-kit.d.ts`).
 

@@ -1,6 +1,6 @@
 # Flow spec
 
-Status: step 1 approved and built 2026-12-18 (deploy steps removed the same day, GitHub issues added as tickets). Step 2 approved 2026-12-18 and built 2026-12-19 (#8–#11, with new spaces from a task, task colors, and fold all added while building). Step 3 approved and built 2026-12-19 (#19–#21, with review before push, other tasks' code, and hardening of Fix and flow-review added while building). Requirement 42 (install.sh checks `twg` and `gh`) approved 2026-12-19 (task 5), and the spec brought in line with what was built the same day. Problem, Spec and Split merged into one Plan stage, approved and built 2026-12-21 (task 3). Step 4 approved 2026-12-29 (task 5) and its skill written the same day. Step 5 approved and built 2026-12-31 (issue #1); not yet tried between two real machines. Later steps are outlines, to be specified before they are built.
+Status: step 1 approved and built 2026-12-18 (deploy steps removed the same day, GitHub issues added as tickets). Step 2 approved 2026-12-18 and built 2026-12-19 (#8–#11, with new spaces from a task, task colors, and fold all added while building). Step 3 approved and built 2026-12-19 (#19–#21, with review before push, other tasks' code, and hardening of Fix and flow-review added while building). Requirement 42 (install.sh checks `twg` and `gh`) approved 2026-12-19 (task 5), and the spec brought in line with what was built the same day. Problem, Spec and Split merged into one Plan stage, approved and built 2026-12-21 (task 3). Step 4 approved 2026-12-29 (task 5) and its skill written the same day. Step 5 approved and built 2026-12-31 (issue #1), tried between two real machines 2027-01-01; requirement 72 (`install.sh --agent`) approved and built 2027-01-01. Later steps are outlines, to be specified before they are built.
 
 ## Problem
 
@@ -221,6 +221,7 @@ Agents often work on another machine that Herdr is connected to. Their links and
     - `flow`: reports a link as queued, not linked, and looks at refusals.
 70. **Tasks already saved on a remote machine** are left exactly as they are. `flow tasks --own` lists them there, and the panel says how many there are. `flow import <machine> <id>`, run by the person at home, copies one to a new id here, with its spaces and files marked as that machine's, and records where it came from so that it isn't imported twice. The original is never changed or deleted.
 71. Home checks an event as it checks a command typed there. An event can do only what 52, 59, 67 and 68 name; it can't delete a task, start an agent or run a program at home.
+72. **Installing there.** `./install.sh --agent` links only the `flow` command and the three skills. It doesn't need the Herdr app and changes nothing in its folder, so a layout installed before stays. Until home has connected it says to wait for that before using `flow` there, and on a machine whose role is `home` it names `flow role remote`. `./install.sh --remove` takes out either kind of install, also without the Herdr app. Without the app, a plain `./install.sh` still stops, and names `--agent`.
 
 **Decided 2026-12-31:** `flow new` asks home and waits (59); the copy holds detail only for tasks with a space there (61); the role is saved, not guessed (54); each home has its own queue (64); tasks already on a remote machine are imported by hand (70). Left for later: detecting PRs and shared checkouts in remote spaces, so requirements 22, 26 and New checkout in the panel still cover only spaces at home.
 
@@ -232,6 +233,7 @@ Agents often work on another machine that Herdr is connected to. Their links and
 - With the window closed, links made on a remote machine wait, `flow show` there says how old its copy is, and both catch up when the window opens.
 - `flow new` on a remote machine creates the task at home, and no task file on that machine changes.
 - Two homes with a task 8 each get only the events meant for them.
+- On a machine where the Herdr app has never run, `./install.sh --agent` makes `flow` and the skills work, and `--remove` takes them out again.
 
 ### Later: automation on status changes (idea)
 
