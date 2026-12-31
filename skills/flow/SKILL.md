@@ -28,12 +28,12 @@ Change only the code of the task your space is attached to (`flow show <id>` nam
 
 ## When to link
 
-- Right after `gh pr create` (or any PR you open): link the PR's URL.
+- **Every PR you open:** link its URL straight after `gh pr create`, before you report the PR to the person. Link it to the task the person gave you, otherwise to the one your space is attached to, even if that task's title seems to be about something else: they chose the task. Mention the mismatch if it matters, but don't hold the link back. Report the PR with the task `flow` says it is linked to or queued for. With neither task, follow "Which task" below; if the person names none, report the PR as not linked and leave it at that.
 - When you pick up an existing Jira ticket or create one: link its key, for example `PLT-123`.
 - When you open or pick up a GitHub issue for the task: link its URL; Flow tracks it as a ticket.
 - When you write a spec, plan or design doc for the task: link its path or URL.
 
-Link only what belongs to the task you were given. Linking the same item twice does nothing, so a repeat is harmless.
+Apart from your own PRs, link only what belongs to the task you were given. Linking the same item twice does nothing, so a repeat is harmless.
 
 ## Which task
 
