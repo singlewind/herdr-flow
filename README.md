@@ -14,6 +14,7 @@ One piece of work can touch several repositories, PRs and tickets. Flow keeps th
 - **Sidebar by task.** Spaces and agents are grouped under each task's short name and color. The ✓ button in each list's header turns that off.
 - **Live status.** Jira tickets, GitHub issues and PRs, with review decision and CI.
 - **Fix.** When your PR has unanswered review comments, Fix starts Claude Code in the task's space to draft fixes and replies. It pushes and replies only after you approve.
+- **Agents on other machines.** Work an agent links on a machine connected to Herdr reaches your tasks within seconds.
 - **`/auto-dev`.** Type it in Claude Code in a task's space to work through the task's open tickets unattended: one stacked draft PR per ticket, an ADR for each uncertain decision, and a report at the end. It never merges. Permission prompts still wait for you, so choose a permission mode that allows its edits, pushes and PRs before you leave it.
 - **New checkout.** When two tasks share one checkout, both say so, and one click gives the task its own.
 
@@ -56,6 +57,23 @@ flow status
 ```
 
 `flow --help` lists every command. Tasks are stored on your computer, in `~/.config/herdr-flow/tasks`.
+
+### Agents on other machines
+
+Install `flow` on a machine connected to Herdr, and the agents in its spaces can use it too. If the Herdr app has never run there, `install.sh` stops, so link the command and skills by hand:
+
+```sh
+git clone https://github.com/singlewind/herdr-flow.git && cd herdr-flow
+mkdir -p ~/.local/bin ~/.claude/skills
+ln -s "$PWD/bin/flow" ~/.local/bin/flow
+for s in flow flow-review auto-dev; do ln -s "$PWD/skills/$s" ~/.claude/skills/$s; done
+```
+
+Your tasks stay on your computer. On the other machine `flow` queues each change, and your computer collects it about every 15 seconds while Herdr's window is open. In return the machine gets a read-only copy of your open tasks: in full for tasks with a space there, only the id, title, stage and space names for the rest.
+
+- `flow events`, there, lists changes that are waiting or were refused, and why.
+- `flow role` says whether a computer keeps tasks (`home`) or works for another (`remote`).
+- Tasks that machine already had stay there untouched; `flow import <machine> <id>`, on your computer, copies one over.
 
 ## More
 

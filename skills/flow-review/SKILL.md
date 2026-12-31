@@ -13,6 +13,8 @@ Flow's Fix button starts you in one of the task's spaces, in a checkout of the P
 flow comments --json <PR link>
 ```
 
+This reads GitHub directly, also on a connected machine, where nothing is queued; it needs `gh` signed in there.
+
 Each thread waiting on the person has its file and line, author, first comment, whether it is outdated, and the ids you reply with (`comment`). If there are none, say so and stop.
 
 ## 2. Work in a checkout of your own
