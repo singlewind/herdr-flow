@@ -6,6 +6,8 @@
 # link until the link is renewed.
 #   ./install.sh            link
 #   ./install.sh --copy     copy instead
+#   ./install.sh --agent    link only the command and skills, for a machine whose
+#                           tasks are on another computer; needs no Herdr app
 #   ./install.sh --remove   take the links and copies out again
 # Never replaces a file or folder that isn't a link to this repo or a copy it made.
 set -eu
@@ -14,14 +16,33 @@ app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
 bin=${FLOW_BIN_DIR:-$HOME/.local/bin}
 skills=${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}
 # Each item is source:destination.
-items="mods/flow-side:$app/mods/flow-side mods/flow-tabs:$app/mods/flow-tabs mods/flow-tasks:$app/mods/flow-tasks
-layouts/flow.json:$app/layouts/flow.json bin/flow:$bin/flow skills/flow:$skills/flow
+herdr="mods/flow-side:$app/mods/flow-side mods/flow-tabs:$app/mods/flow-tabs mods/flow-tasks:$app/mods/flow-tasks
+layouts/flow.json:$app/layouts/flow.json"
+agent="bin/flow:$bin/flow skills/flow:$skills/flow
 skills/flow-review:$skills/flow-review skills/auto-dev:$skills/auto-dev"
 mode=${1:---link}
-case $mode in --link|--copy|--remove) ;; *) sed -n '2,10p' "$0"; exit 2;; esac
+case $mode in
+  --link|--copy|--remove) items="$herdr $agent";;
+  --agent) items=$agent;;
+  *) sed -n '2,12p' "$0"; exit 2;;
+esac
 # Where --copy lists what it copied, so a rerun or --remove knows which copies are its own.
 copies=${FLOW_HOME:-$HOME/.config/herdr-flow}/installed-copies
-[ -d "$app/mods" ] || { echo "No Herdr app folder at $app. Start Herdr once first." >&2; exit 1; }
+case $mode in --link|--copy)
+  [ -d "$app/mods" ] || {
+    echo "No Herdr app folder at $app. Start Herdr once first, or run ./install.sh --agent for only the command and skills." >&2
+    exit 1
+  };;
+--remove)
+  # Mods copied into another app folder would be left behind, and forgotten.
+  if [ ! -d "$app/mods" ] && [ -f "$copies" ]; then
+    other=$(sed -n 's|^[0-9]* [0-9]* \(.*\)/mods/flow-tasks$|\1|p' "$copies")
+    if [ -n "$other" ] && [ -e "$other/mods/flow-tasks" ]; then
+      echo "Flow's mods are in $other, not $app. Run it with HERDR_APP_HOME set to that folder; nothing was changed." >&2
+      exit 1
+    fi
+  fi;;
+esac
 
 # A copy's checksum (names, contents, link targets; not Herdr's own files or hidden ones), so changes make it not ours.
 sig() {
@@ -44,7 +65,8 @@ ours() { { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; } || { [ ! -L "$1" ] &&
 within() (
   limit=$1; shift
   "$@" </dev/null >/dev/null & pid=$!
-  (sleep "$limit"; kill "$pid") & guard=$!
+  # Its sleep outlives it, so it must not hold the output open: a pipe reading this script would wait for it.
+  (sleep "$limit"; kill "$pid") >/dev/null & guard=$!
   if wait "$pid"; then rc=0; else rc=$?; fi
   kill "$guard" || true
   exit "$rc"
@@ -78,18 +100,19 @@ for i in $items; do
   elif [ -e "$dst" ] || [ -L "$dst" ]; then left="$left $dst"
   fi
   case $mode in
-    --link) ln -s "$src" "$dst";;
+    --link|--agent) ln -s "$src" "$dst";;
     --copy) mv "$new" "$dst";;
   esac
 done
 rm -rf "$staging"
 if [ "$mode" = --copy ]; then
   mv "$copies.new" "$copies"
-else
+elif [ "$mode" != --agent ]; then # The layout and mods may still be copies.
   rm -f "$copies" "$copies.new"
 fi
 if [ "$mode" = --remove ]; then
   echo "Removed. Tasks in ~/.config/herdr-flow are kept."
+  [ -d "$app/mods" ] || echo "There is no Herdr app folder at $app, so no layout or mods were looked for."
   for d in $left; do echo "Left $d: it isn't a link to this repo or a copy this script made."; done
 else
   case ":$PATH:" in *":$bin:"*) ;; *) echo "Note: $bin is not on PATH; add it so flow runs." ;; esac
@@ -105,5 +128,18 @@ else
       echo "Note: could not confirm a $tool sign-in (offline or signed out). Sign in with: $login"
     fi
   done
-  echo "Installed. Show it with: herdr-app do layout.switch --name flow"
+  if [ "$mode" = --agent ]; then
+    echo "Installed the flow command and skills."
+    # flow role says home when none is saved, and the file can hold an id alone.
+    role=
+    ! grep -q '"role"' "${FLOW_HOME:-$HOME/.config/herdr-flow}/role.json" 2>/dev/null || role=$("$repo/bin/flow" role 2>/dev/null) || role=
+    case $role in
+      remote*) ;;
+      home*) echo "This machine is set to keep tasks of its own. For it to work on another computer's, run: flow role remote";;
+      *) echo "Next, open the Tasks panel in Herdr on your computer, connected to this machine. Use flow here only once"
+         echo "'flow role' prints remote: a task made before that stays on this machine.";;
+    esac
+  else
+    echo "Installed. Show it with: herdr-app do layout.switch --name flow"
+  fi
 fi

@@ -42,6 +42,7 @@ herdr-app do layout.switch --name flow
 | `claude` | Fix, and agents linking their own work | `claude` |
 
 - `./install.sh --copy` copies instead of linking.
+- `./install.sh --agent` links only `flow` and the skills, for [agents on other machines](#agents-on-other-machines).
 - `./install.sh --remove` takes everything out again and keeps your tasks.
 - Your `main` layout is not touched; cmd-shift-l switches between layouts.
 
@@ -60,14 +61,14 @@ flow status
 
 ### Agents on other machines
 
-Install `flow` on a machine connected to Herdr, and the agents in its spaces can use it too. If the Herdr app has never run there, `install.sh` stops, so link the command and skills by hand:
+Install `flow` on a machine connected to Herdr, and the agents in its spaces can use it too. On that machine:
 
 ```sh
 git clone https://github.com/singlewind/herdr-flow.git && cd herdr-flow
-mkdir -p ~/.local/bin ~/.claude/skills
-ln -s "$PWD/bin/flow" ~/.local/bin/flow
-for s in flow flow-review auto-dev; do ln -s "$PWD/skills/$s" ~/.claude/skills/$s; done
+./install.sh --agent
 ```
+
+This links only the command and the skills, and doesn't need the Herdr app there. Then open the Tasks panel on your computer, connected to that machine, and wait until `flow role` there prints `remote`: a task made there before that stays there. If it was set to keep tasks of its own, run `flow role remote` there first.
 
 Your tasks stay on your computer. On the other machine `flow` queues each change, and your computer collects it about every 15 seconds while Herdr's window is open. In return the machine gets a read-only copy of your open tasks: in full for tasks with a space there, only the id, title, stage and space names for the rest.
 
